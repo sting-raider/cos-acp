@@ -3,6 +3,7 @@
 // Credential discovery and worker routes follow cos-bridge (MIT, github.com/abdulsalamgs/cos-bridge).
 import { agent, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, McpOverAcpCaller } from '@agentclientprotocol/sdk/unstable';
 import { randomUUID, createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import fsSync, { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,6 +34,8 @@ const IDLE_USAGE_MS = Math.max(500, Number(process.env.COS_ACP_IDLE_USAGE_MS) ||
 // same session lease even if browser pickup takes longer than that timeout.
 const STOP_SLICE_MS = Math.max(500, Math.min(6500, Number(process.env.COS_ACP_STOP_SLICE_MS) || 5000));
 const STOP_DRAIN_MS = 120_000;
+const STOP_WATCHDOG_MS = Math.max(1000, Math.min(15 * 60_000, Number(process.env.COS_ACP_STOP_WATCHDOG_MS) || 15 * 60_000));
+const STOP_WATCHDOG = process.env.COS_ACP_STOP_WATCHDOG !== '0';
 const DEFAULT_MODEL = 'default';
 const VERSION = JSON.parse(fsSync.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const TIMING = process.env.COS_ACP_TIMING === '1';
@@ -485,8 +488,9 @@ async function localContextSettings(id) {
 async function publishUsage(session, signal, notify, id = session.directId, { onlyChanged = false, info: providedInfo } = {}) {
   if (!notify || !id || signal.aborted) return;
   try {
-    const info = providedInfo ?? (await cos(`/v1/sessions/${id}`, undefined,
-      AbortSignal.any([signal, AbortSignal.timeout(1000)]))).session;
+    const info = providedInfo !== undefined ? providedInfo : (await cos(`/v1/sessions/${id}`, undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(1000)])).catch(() => null))?.session;
+    if (signal.aborted) return false;
     const local = await localContextSettings(id);
     // A local handoff can commit while an API read is in flight. Never pair
     // the successor's reset with the superseded conversation's token count.
@@ -670,14 +674,30 @@ async function finishInput(session, input, nextFrom, delivered) {
 async function waitForInput(session, input, signal, onText, { stopping = false, notify, buffered = false, initialOutbox } = {}) {
   let journal = new DirectJournal();
   const updates = directUpdates(onText, notify, buffered || stopping);
-  const attempt = work => stopping ? work() : withRetry(work, signal, { notify: onText });
   const deadline = Date.now() + DIRECT_PICKUP_MS;
   let streamAbort = new AbortController();
+  let readAbort = new AbortController(), snapshotRead, receiptRead, usageRead;
   const initialFrom = Number.isSafeInteger(input.from) && input.from >= 0 ? input.from : 0;
   let outbox = initialOutbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, liveUnknown = false, lastFullRead = 0;
   let streaming = false, connecting = false, lastConnect = 0, changed = false, wake;
   let stopSent = false, stoppedAt, lastTurnId, lastUserId, orphanSettledAt, orphanKey, deliveryLogged = false, lastCancel = Date.now();
   const signalChange = () => { changed = true; wake?.(); };
+  // A slow reconciliation HTTP request must not hold up a proven SSE event.
+  // Reads are single-flight, abortable, and scoped to the current journal.
+  // Mutations and durable state changes remain serialized in the main loop.
+  const launchRead = (work, retry = true) => {
+    const controller = readAbort;
+    const readSignal = AbortSignal.any([signal, controller.signal]);
+    const job = { done: false };
+    Promise.resolve().then(() => retry && !stopping ? withRetry(() => work(readSignal), readSignal) : work(readSignal))
+      .then(value => { job.value = value; }, error => { job.error = error; })
+      .finally(() => { job.done = true; if (controller === readAbort && !readSignal.aborted) signalChange(); });
+    return job;
+  };
+  const snapshot = start => {
+    const target = journal, id = input.sessionId;
+    return launchRead(s => reconcileJournal(id, target, s, work => stopping ? work() : withRetry(work, s), start), false);
+  };
   const connect = () => {
     if (connecting || Date.now() - lastConnect < DIRECT_RECONCILE_MS) return;
     connecting = true;
@@ -702,13 +722,18 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       changed = false;
       connect();
       const interval = stopping ? 300 : streaming ? DIRECT_RECONCILE_MS : DIRECT_POLL_MS;
-      if (Date.now() - lastSnapshot >= interval) {
-        from = await reconcileJournal(input.sessionId, journal, signal, attempt, from);
+      if (snapshotRead?.done) {
+        if (snapshotRead.error) throw snapshotRead.error;
+        from = snapshotRead.value;
+        snapshotRead = undefined;
         lastSnapshot = Date.now();
       }
+      if (!snapshotRead && Date.now() - lastSnapshot >= interval) snapshotRead = snapshot(from);
       let match = journal.match(input, outbox);
-      if ((!match.user || outbox?.state !== 'sent') && Date.now() - lastInputRead >= (outbox?.state === 'sent' ? 4000 : DIRECT_POLL_MS)) {
-        outbox = await attempt(() => readInput(input.id, signal)) ?? outbox;
+      if (receiptRead?.done) {
+        if (receiptRead.error) throw receiptRead.error;
+        outbox = receiptRead.value ?? outbox;
+        receiptRead = undefined;
         lastInputRead = Date.now();
         if (!deliveryLogged && outbox?.state === 'sent') {
           deliveryLogged = true;
@@ -717,6 +742,8 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         }
         if (outbox?.state === 'sent' && outbox.deliveredSessionId && outbox.deliveredSessionId !== input.sessionId) {
           streamAbort.abort(); streamAbort = new AbortController();
+          readAbort.abort(); readAbort = new AbortController();
+          snapshotRead = receiptRead = usageRead = undefined;
           journal = new DirectJournal();
           adoptDelivery(input, outbox);
           await saveSession(session);
@@ -726,13 +753,15 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         }
         match = journal.match(input, outbox);
       }
+      if (!receiptRead && (!match.user || outbox?.state !== 'sent') && Date.now() - lastInputRead >= (outbox?.state === 'sent' ? 4000 : DIRECT_POLL_MS)) {
+        receiptRead = launchRead(s => readInput(input.id, s));
+      }
       let original = match;
-      if (!original.user && initialFrom > 0 && (outbox?.state === 'sent' || input.accepted && Date.now() - (deadline - DIRECT_PICKUP_MS) > 5000) && Date.now() - lastFullRead >= 30000) {
+      if (!snapshotRead && !original.user && initialFrom > 0 && (outbox?.state === 'sent' || input.accepted && Date.now() - (deadline - DIRECT_PICKUP_MS) > 5000) && Date.now() - lastFullRead >= 30000) {
         // A journal rewrite or a stale cursor must not strand an input. Once
         // delivery is confirmed, reconcile from the origin if the echo is absent.
         lastFullRead = Date.now();
-        from = await reconcileJournal(input.sessionId, journal, signal, attempt);
-        original = match = journal.match(input, outbox);
+        snapshotRead = snapshot(0);
       }
       match = journal.continuation(match);
       const { user, turnId, answer, end, events } = match;
@@ -788,14 +817,23 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
           }
         }
       } else { orphanSettledAt = orphanKey = undefined; }
-      if (!user && (outbox?.state === 'failed' && (!stopping || outbox.delivery === 'not_sent') || outbox?.delivery === 'not_sent' && outbox?.state === 'cancelled')) {
-        await finishInput(session, input, from, false);
-        if (stopping) return { stopReason: 'cancelled' };
-        throw new Error(`CoS did not send the message${outbox.error ? ` (${outbox.error})` : '.'}`);
+      if (!user && ['failed', 'cancelled'].includes(outbox?.state)) {
+        if (outbox.delivery === 'not_sent') {
+          await finishInput(session, input, from, false);
+          if (stopping) return { stopReason: 'cancelled' };
+          throw new Error('CoS confirmed that the message was not sent.');
+        }
+        if (!stopping) throw new Error('CoS reported an uncertain browser delivery. The original input is retained; recover or explicitly stop it before submitting another prompt.');
       }
-      if (!stopping && user && Date.now() - lastUsage >= 5000) {
+      if (usageRead?.done) {
+        const info = usageRead.value?.session ?? null;
+        usageRead = undefined;
+        await publishUsage(session, signal, notify, input.sessionId, { onlyChanged: true, info });
+      }
+      if (!stopping && notify && user && !usageRead && Date.now() - lastUsage >= 5000) {
         lastUsage = Date.now();
-        await publishUsage(session, signal, notify, input.sessionId);
+        const id = input.sessionId;
+        usageRead = launchRead(s => cos(`/v1/sessions/${id}`, undefined, AbortSignal.any([s, AbortSignal.timeout(1000)])), false);
       }
       if (end) endedAt ??= Date.now();
       if ((match.pending || end?.outcome === 'stopped' || stopping && match.continued && !end) && Date.now() - lastLiveRead >= (stopping ? 500 : 3000)) {
@@ -858,7 +896,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       await pause(stopping ? 300 : DIRECT_POLL_MS);
     }
     signal.throwIfAborted();
-  } finally { streamAbort.abort(); }
+  } finally { streamAbort.abort(); readAbort.abort(); }
 }
 
 async function cancelDirectInput(input, signal) {
@@ -884,6 +922,45 @@ async function stopDirect(session, signal) {
     else await waitForInput(session, input, signal, () => {}, { stopping: true, initialOutbox: receipt });
   } catch { /* The durable stop intent is retried, not discarded. */ }
   return !session.pendingInput;
+}
+
+// Only an explicitly stopped, durably recorded input may be reconciled by
+// this process. It never submits prompts or attaches to a different input.
+function launchStopWatchdog(session) {
+  const input = session.pendingInput;
+  if (!STOP_WATCHDOG || !input?.stopRequested || session.stopWatchdogId === input.id) return;
+  session.stopWatchdogId = input.id;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(APPDATA|LOCALAPPDATA|USERPROFILE|HOME|XDG_CONFIG_HOME|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|PATH|COS_DATA_DIR|COS_ACP_STATE_DIR|COS_ACP_DIRECT_POLL_MS|COS_ACP_STOP_SLICE_MS|COS_ACP_STOP_WATCHDOG_MS)$/i.test(key)));
+  try {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--recover-stop', session.id, input.id], {
+      env, detached: true, windowsHide: true, stdio: 'ignore', shell: false,
+    });
+    child.on('error', () => { session.stopWatchdogId = null; void logError(`Unable to launch Stop recovery for ACP session ${session.id}.`); });
+    child.unref();
+  } catch { session.stopWatchdogId = null; void logError(`Unable to launch Stop recovery for ACP session ${session.id}.`); }
+}
+
+async function recoverStopOnly(id, inputId) {
+  if (!/^[a-z0-9-]{8,64}$/i.test(id ?? '') || !/^[a-z0-9-]{8,64}$/i.test(inputId ?? '')) return;
+  const deadline = Date.now() + STOP_WATCHDOG_MS;
+  const signal = AbortSignal.timeout(STOP_WATCHDOG_MS);
+  while (!signal.aborted && Date.now() < deadline) {
+    let release;
+    try {
+      // An unlocked read is only an exit hint. Recheck under the lease before
+      // any mutation; an active provider may have already settled this input.
+      const hint = await loadSession(id);
+      if (!hint?.pendingInput?.stopRequested || hint.pendingInput.id !== inputId) return;
+      release = await acquireSessionLease(STATE_DIR, id);
+      const session = await loadSession(id);
+      if (!session?.pendingInput?.stopRequested || session.pendingInput.id !== inputId) return;
+      if (await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]))) return;
+    } catch (error) {
+      if (error.code !== 'session_busy') await logError(`Stop recovery session=${id}: ${error.code ?? error.name ?? 'error'}`);
+    } finally { await release?.(); }
+    await sleep(500, signal);
+  }
+  await logError(`Stop still unconfirmed for ACP session ${id}; durable intent retained for resume.`);
 }
 
 async function drainDirectStop(session, notify) {
@@ -1102,7 +1179,12 @@ async function handlePrompt({ params, signal, client }) {
     }
       return { stopReason: await runTurn(session, session.workerId ? raw : splitFirstPrompt(raw), turnSignal, onText) };
     } catch (error) {
-      if (release && direct && session.pendingInput && (session.abort.signal.aborted || turnSignal.aborted && !processAbort.signal.aborted)) {
+      if (release && direct && session.pendingInput && session.abort.signal.aborted) {
+        if (!session.pendingInput.stopRequested) {
+          session.pendingInput.stopRequested = true;
+          await saveSession(session);
+        }
+        if (session.pendingInput.attempted || session.pendingInput.accepted) launchStopWatchdog(session);
         const confirmed = await stopDirect(session, AbortSignal.timeout(STOP_SLICE_MS));
         if (!confirmed && !processAbort.signal.aborted) await onText('Stop requested. CoS has not confirmed cancellation yet; the adapter will keep cancelling this input if it is delivered late. No new prompt will be sent until it settles.\n');
         if (confirmed) await publishUsage(session, AbortSignal.timeout(1500), notify);
@@ -1133,7 +1215,9 @@ async function handlePrompt({ params, signal, client }) {
     }
 }
 
-if (process.argv[1]?.endsWith('cos-acp.mjs')) {
+if (process.argv[1]?.endsWith('cos-acp.mjs') && process.argv[2] === '--recover-stop') {
+  await recoverStopOnly(process.argv[3], process.argv[4]);
+} else if (process.argv[1]?.endsWith('cos-acp.mjs')) {
   // A lost ACP transport is not user consent to stop the browser generation.
   // Release local resources and let a new ACP process adopt the pending input.
   process.stdin.once('end', () => processAbort.abort());

@@ -46,7 +46,7 @@ async function harness(t, { onSpawn, onMessage, stateDir, resumeId, intercept, s
     const reply = v => res.end(JSON.stringify(v));
     const forced = intercept?.(call, w);
     if (forced) { res.statusCode = forced.status; return reply(forced.body); }
-    const direct = serve?.(new URL(req.url, 'http://localhost'), body && JSON.parse(body));
+    const direct = await serve?.(new URL(req.url, 'http://localhost'), body && JSON.parse(body));
     if (direct) { res.statusCode = direct.status ?? 200; return reply(direct.body); }
     if (req.url === '/v1/health') return reply({ protocol: 1, routes: ['/v1/workers/{ownerId}'] });
     if (req.url.endsWith('/spawn')) { w.spawned = true; w.state = 'active'; onSpawn(w, JSON.parse(body)); if (w.failSpawnAfterCreate) { w.failSpawnAfterCreate = false; res.statusCode = 500; return reply({ error: 'internal' }); } return reply({ runId: '11111111-1111-4111-8111-111111111111', workers: [{ id: 'worker-1' }] }); }
@@ -62,7 +62,7 @@ async function harness(t, { onSpawn, onMessage, stateDir, resumeId, intercept, s
   writeFileSync(path.join(dir, 'control-api/token'), 'tok');
   if (config) writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config));
   beforeSetup?.(dir);
-  const child = spawn(process.execPath, [path.join(import.meta.dirname, 'cos-acp.mjs')], { env: { ...process.env, COS_DATA_DIR: dir, COS_ACP_POLL_MS: '20', COS_ACP_SETTLE_MS: '100', COS_ACP_STATE_DIR: stateDir ?? path.join(dir, 'state'), COS_ACP_BACKOFF_MS: '20', COS_ACP_SKILL_DIRS: '', COS_ACP_LEGACY_WORKERS: serve ? '0' : '1', ...env } });
+  const child = spawn(process.execPath, [path.join(import.meta.dirname, 'cos-acp.mjs')], { env: { ...process.env, COS_DATA_DIR: dir, COS_ACP_POLL_MS: '20', COS_ACP_SETTLE_MS: '100', COS_ACP_STATE_DIR: stateDir ?? path.join(dir, 'state'), COS_ACP_BACKOFF_MS: '20', COS_ACP_SKILL_DIRS: '', COS_ACP_STOP_WATCHDOG: '0', COS_ACP_LEGACY_WORKERS: serve ? '0' : '1', ...env } });
   t.after(() => { child.kill(); server.close(); });
   const seen = [], waiters = new Map();
   let id = 0;
@@ -99,6 +99,7 @@ async function harness(t, { onSpawn, onMessage, stateDir, resumeId, intercept, s
     prompt: text => rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text }] }),
     promptBlocks: prompt => rpc('session/prompt', { sessionId, prompt }),
     cancel: () => write({ method: 'session/cancel', params: { sessionId } }),
+    cancelRequest: () => write({ method: '$/cancel_request', params: { requestId: id } }),
     kill: () => child.kill(),
     exit: () => once(child, 'exit'),
     disconnect: () => child.stdin.end(),
@@ -160,7 +161,7 @@ function directAPI(replyText, { onInput, contextTokens } = {}) {
 
 // The actual CoS new-chat opening is not cancellable until browser delivery
 // succeeds. Before that, even the logical session's journal may return 404.
-function delayedOpeningAPI() {
+function delayedOpeningAPI({ failedUnconfirmed = false } = {}) {
   const api = directAPI(() => undefined);
   let receipt, delivered = false;
   const posts = [], stops = [];
@@ -174,7 +175,7 @@ function delayedOpeningAPI() {
     if (url.pathname === '/v1/inputs' && body) {
       posts.push(body);
       assert.equal(posts.length, 1, 'cancel recovery must never submit another prompt');
-      receipt = { ...body, sessionId: body.id, state: 'queued', delivery: 'pending' };
+      receipt = { ...body, sessionId: body.id, state: failedUnconfirmed ? 'failed' : 'queued', delivery: failedUnconfirmed ? 'unconfirmed' : 'pending' };
       return { status: 202, body: { input: receipt } };
     }
     if (url.pathname === '/v1/inputs') return { body: { inputs: receipt ? [receipt] : [] } };
@@ -240,6 +241,42 @@ test('persisted Stop is recovered on idle ACP resume without another prompt', { 
   assert.deepEqual(api.stops, ['late-generation']);
   assert.equal(api.posts.length, 1);
   assert.equal(b.chunks().length, 0, 'idle recovery must not generate a new T3 answer');
+});
+
+test('an unconfirmed failed browser send retains the exact pending input and recovers without replay', { timeout: 10000 }, async t => {
+  const api = delayedOpeningAPI({ failedUnconfirmed: true });
+  const h = await harness(t, { serve: api.serve, stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50' } });
+  const file = path.join(h.dir, 'state', h.sessionId + '.json');
+  const response = await h.prompt('uncertain native send');
+  assert.ok(response.error, 'uncertain delivery must not be reported as success');
+  const pending = JSON.parse(readFileSync(file, 'utf8')).pendingInput;
+  assert.equal(pending?.id, api.posts[0].id, 'unconfirmed failure must retain the admitted input');
+  api.deliver();
+  // A later Stop/recovery must still refer to the original input. No automatic
+  // replay or replacement ID is allowed after unconfirmed native Send.
+  const retry = h.prompt('uncertain native send');
+  await new Promise(resolve => setTimeout(resolve, 150));
+  h.cancel();
+  assert.equal((await retry).result?.stopReason, 'cancelled');
+  assert.equal(api.posts.length, 1);
+  assert.deepEqual(api.stops, ['late-generation']);
+});
+
+test('explicit Stop is reconciled after the original ACP process exits without a provider resume', { timeout: 12000 }, async t => {
+  const api = delayedOpeningAPI();
+  const h = await harness(t, { serve: api.serve, stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STOP_SLICE_MS: '500', COS_ACP_STOP_WATCHDOG: '1', COS_ACP_STOP_WATCHDOG_MS: '7000' } });
+  const file = path.join(h.dir, 'state', h.sessionId + '.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  const prompt = h.prompt('explicit Stop before provider switch');
+  await eventually(() => api.posts.length === 1);
+  h.cancel();
+  assert.equal((await prompt).result?.stopReason, 'cancelled');
+  assert.equal(read().pendingInput.stopRequested, true);
+  const exited = h.exit(); h.kill(); await exited;
+  api.deliver();
+  await eventually(() => read().pendingInput === null, 5000);
+  assert.deepEqual(api.stops, ['late-generation']);
+  assert.equal(api.posts.length, 1);
 });
 
 test('advertises the CoS account model catalog and uses the selected model and effort after resume', async t => {
@@ -648,6 +685,25 @@ test('ACP transport EOF leaves a delivered prompt recoverable instead of issuing
   assert.equal(b.chunks().join(''), 'EOF recovered');
 });
 
+test('RPC request cancellation is not an explicit session Stop', { timeout: 10000 }, async t => {
+  let begin;
+  const started = new Promise(resolve => begin = resolve);
+  const api = directAPI(() => undefined, { onInput(_, turn) { begin(turn); } });
+  const h = await harness(t, { serve: api.serve, stream: api.stream });
+  const prompt = h.prompt('preserve valid generation when client stops waiting');
+  const { append, turnId } = await started;
+  h.cancelRequest();
+  await prompt;
+  assert.deepEqual(api.stops, []);
+  const file = path.join(h.dir, 'state', h.sessionId + '.json');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).pendingInput?.id, api.inputs[0].id);
+  append({ kind: 'assistant_message', turnId, final: true, message: { text: 'Still valid' } });
+  append({ kind: 'turn_end', turnId, outcome: 'completed' });
+  assert.equal((await h.prompt('preserve valid generation when client stops waiting')).result?.stopReason, 'end_turn');
+  assert.equal(api.inputs.length, 1);
+  assert.equal(h.chunks().join(''), 'Still valid');
+});
+
 test('delivered-session remap resets the persisted journal cursor before restart', { timeout: 10000 }, async t => {
   const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-remap-')), 'sessions');
   const old = randomUUID(), successor = randomUUID();
@@ -886,6 +942,43 @@ test('SSE delivers partial chunks before completion and late final without dupli
   assert.deepEqual(h.chunks(), ['Hel', 'lo']);
   assert.ok(h.updates().some(u => u.sessionUpdate === 'tool_call' && u.status === 'completed'));
   assert.ok(h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 12345 && u.size === 128000));
+});
+
+test('SSE text is not held behind a slow snapshot or context read', { timeout: 10000 }, async t => {
+  let begin, reading, usageReading;
+  const started = new Promise(resolve => begin = resolve);
+  const snapshotStarted = new Promise(resolve => reading = resolve);
+  const usageStarted = new Promise(resolve => usageReading = resolve);
+  const api = directAPI(() => undefined, { contextTokens: 12345, onInput: (_, turn) => begin(turn) });
+  const h = await harness(t, { stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '100' }, async serve(url, body) {
+    if (url.pathname.endsWith('/events')) {
+      reading();
+      await new Promise(resolve => setTimeout(resolve, 1300));
+    } else if (url.pathname.startsWith('/v1/sessions/') && !url.searchParams.has('live')) {
+      usageReading();
+      await new Promise(resolve => setTimeout(resolve, 700));
+    }
+    return api.serve(url, body);
+  } });
+  const result = h.prompt('stream without head-of-line blocking');
+  const { append, turnId } = await started;
+  await snapshotStarted;
+  let at = Date.now();
+  const first = append({ kind: 'assistant_message', turnId, messageId: 'fast-reply', final: false, message: { text: 'First' } });
+  await eventually(() => h.chunks().join('') === 'First', 2500);
+  const snapshotDelay = Date.now() - at;
+  await usageStarted;
+  at = Date.now();
+  append({ kind: 'assistant_message', turnId, messageId: 'fast-reply', position: first.position, final: false, message: { text: 'First second' } });
+  await eventually(() => h.chunks().join('') === 'First second', 2500);
+  const usageDelay = Date.now() - at;
+  append({ kind: 'assistant_message', turnId, messageId: 'fast-reply', position: first.position, final: true, message: { text: 'First second final' } });
+  append({ kind: 'turn_end', turnId, outcome: 'completed' });
+  assert.equal((await result).result?.stopReason, 'end_turn');
+  assert.equal(h.chunks().join(''), 'First second final');
+  console.log(`SSE forwarding during 1300ms snapshot: ${snapshotDelay}ms; during 700ms context read: ${usageDelay}ms`);
+  assert.ok(snapshotDelay < 400, `snapshot blocked SSE: ${snapshotDelay}ms`);
+  assert.ok(usageDelay < 400, `context read blocked SSE: ${usageDelay}ms`);
 });
 
 test('snapshot fallback finds a late final at an old journal position', { timeout: 10000 }, async t => {
