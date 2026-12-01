@@ -28,6 +28,11 @@ const REPLY_SETTLE_MS = 15_000;
 const DIRECT_POLL_MS = Number(process.env.COS_ACP_DIRECT_POLL_MS) || 750;
 const DIRECT_RECONCILE_MS = 4000;
 const IDLE_USAGE_MS = Math.max(500, Number(process.env.COS_ACP_IDLE_USAGE_MS) || 15000);
+// T3 retires unresponsive ACP agents after a 15-second cancellation timeout.
+// Keep the prompt response bounded, then finish an explicit Stop under the
+// same session lease even if browser pickup takes longer than that timeout.
+const STOP_SLICE_MS = Math.max(500, Math.min(6500, Number(process.env.COS_ACP_STOP_SLICE_MS) || 5000));
+const STOP_DRAIN_MS = 120_000;
 const DEFAULT_MODEL = 'default';
 const VERSION = JSON.parse(fsSync.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const TIMING = process.env.COS_ACP_TIMING === '1';
@@ -518,24 +523,32 @@ function watchIdleUsage(session, client) {
   clearInterval(session.idleUsageTimer);
   let checking = false, previous;
   const notify = update => client.notify(methods.client.session.update, { sessionId: session.id, update });
-  session.idleUsageTimer = setInterval(() => {
-    if (checking || session.abort || session.draining || !session.directId || processAbort.signal.aborted) return;
+  const tick = () => {
+    if (checking || session.abort || session.draining || (!session.directId && !session.pendingInput?.stopRequested) || processAbort.signal.aborted || !sessions.has(session.id)) return;
     checking = true;
     session.idleCheck = (async () => {
     let release;
     try {
-      const files = [stateFile(session.id), path.join(dataDir(), 'config.json'), path.join(dataDir(), 'sessions', session.directId, 'meta.json')];
+      const id = session.pendingInput?.sessionId ?? session.directId;
+      const files = [stateFile(session.id), path.join(dataDir(), 'config.json'), ...(id ? [path.join(dataDir(), 'sessions', id, 'meta.json')] : [])];
       const signature = (await Promise.all(files.map(file => fs.stat(file).then(s => `${s.mtimeMs}:${s.size}`).catch(() => 'missing')))).join('|');
-      if (signature === previous || session.abort) return;
+      if (signature === previous && !session.pendingInput?.stopRequested || session.abort) return;
       release = await acquireSessionLease(STATE_DIR, session.id);
       if (session.abort || !sessions.has(session.id)) return;
       await refreshSession(session);
+      if (session.pendingInput?.stopRequested) {
+        // Recover a cancelled input even if the original ACP process was killed.
+        // No new input is posted, and no late assistant chunks reach T3.
+        await stopDirect(session, AbortSignal.timeout(STOP_SLICE_MS));
+      }
       if (await publishUsage(session, processAbort.signal, notify, session.directId, { onlyChanged: true })) previous = signature;
     } catch { /* another process is using this session, or CoS is offline */ }
     finally { await release?.(); checking = false; session.idleCheck = null; }
     })();
-  }, IDLE_USAGE_MS);
+  };
+  session.idleUsageTimer = setInterval(tick, IDLE_USAGE_MS);
   session.idleUsageTimer.unref();
+  if (session.pendingInput?.stopRequested) setImmediate(tick);
 }
 
 async function readInput(id, signal) {
@@ -663,7 +676,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
   const initialFrom = Number.isSafeInteger(input.from) && input.from >= 0 ? input.from : 0;
   let outbox = initialOutbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, liveUnknown = false, lastFullRead = 0;
   let streaming = false, connecting = false, lastConnect = 0, changed = false, wake;
-  let stopSent = false, stoppedAt, lastTurnId, lastUserId, orphanSettledAt, orphanKey, deliveryLogged = false;
+  let stopSent = false, stoppedAt, lastTurnId, lastUserId, orphanSettledAt, orphanKey, deliveryLogged = false, lastCancel = Date.now();
   const signalChange = () => { changed = true; wake?.(); };
   const connect = () => {
     if (connecting || Date.now() - lastConnect < DIRECT_RECONCILE_MS) return;
@@ -723,6 +736,16 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       }
       match = journal.continuation(match);
       const { user, turnId, answer, end, events } = match;
+      if (stopping && !user && outbox?.state !== 'sent' && Date.now() - lastCancel >= 1500) {
+        lastCancel = Date.now();
+        // Opening a new chat (and already-authorized delivery) can refuse
+        // cancellation. Retry while queued; once delivered, stop the exact turn.
+        const receipt = await cancelDirectInput(input, signal);
+        if (receipt?.delivery === 'not_sent') {
+          await finishInput(session, input, from, false);
+          return { stopReason: 'cancelled' };
+        }
+      }
       const userId = user?.messageId ?? user?.position;
       if (lastTurnId !== turnId || lastUserId !== userId) {
         lastTurnId = turnId; lastUserId = userId;
@@ -765,7 +788,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
           }
         }
       } else { orphanSettledAt = orphanKey = undefined; }
-      if (!user && (outbox?.state === 'failed' || outbox?.delivery === 'not_sent' && outbox?.state === 'cancelled')) {
+      if (!user && (outbox?.state === 'failed' && (!stopping || outbox.delivery === 'not_sent') || outbox?.delivery === 'not_sent' && outbox?.state === 'cancelled')) {
         await finishInput(session, input, from, false);
         if (stopping) return { stopReason: 'cancelled' };
         throw new Error(`CoS did not send the message${outbox.error ? ` (${outbox.error})` : '.'}`);
@@ -791,7 +814,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         }
         if (active?.turnId && !active.end && live?.activeTurnId === active.turnId && !stopSent) {
           const result = await cos(`/v1/sessions/${input.sessionId}/stop`, { turnId: active.turnId }, signal)
-            .catch(error => { if (error.status === 409) return null; throw error; });
+            .catch(error => { if (error.status === 409 || missing(error)) return null; throw error; });
           stopSent = Boolean(result);
         }
         await pause(300);
@@ -826,7 +849,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       }
       if (stopping && turnId && !end && !stopSent) {
         const result = await cos(`/v1/sessions/${input.sessionId}/stop`, { turnId }, signal)
-          .catch(error => { if (error.code === 'turn_not_running') return null; throw error; });
+          .catch(error => { if (error.status === 409 || missing(error)) return null; throw error; });
         stopSent = Boolean(result);
       }
       if (!turnId && !original.turnId && Date.now() > deadline) {
@@ -838,31 +861,49 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
   } finally { streamAbort.abort(); }
 }
 
-async function stopDirect(session, onText) {
+async function cancelDirectInput(input, signal) {
+  const result = await cos(`/v1/inputs/${input.id}/cancel`, {}, signal)
+    .catch(error => { if (error.status === 409 || missing(error)) return null; throw error; });
+  return result?.input;
+}
+
+async function stopDirect(session, signal) {
   const input = session.pendingInput;
-  if (!input) return;
-  input.stopRequested = true;
-  await saveSession(session);
+  if (!input) return true;
+  if (!input.stopRequested) {
+    input.stopRequested = true;
+    await saveSession(session);
+  }
   if (input.submission && !input.attempted && !input.accepted) {
     await finishInput(session, input, 0, false);
-    return;
+    return true;
   }
-  const signal = AbortSignal.timeout(6500);
   try {
-    const result = await cos(`/v1/inputs/${input.id}/cancel`, {}, signal)
-      .catch(error => { if (error.status === 409 || missing(error)) return null; throw error; });
-    if (result?.input?.delivery === 'not_sent') await finishInput(session, input, 0, false);
-    else await waitForInput(session, input, signal, onText, { stopping: true });
-  } catch {
-    await onText('T3 stopped sending follow-ups. CoS could not confirm Stop for the current message. Check that chat in CoS.\n');
+    const receipt = await cancelDirectInput(input, signal);
+    if (receipt?.delivery === 'not_sent') await finishInput(session, input, 0, false);
+    else await waitForInput(session, input, signal, () => {}, { stopping: true, initialOutbox: receipt });
+  } catch { /* The durable stop intent is retried, not discarded. */ }
+  return !session.pendingInput;
+}
+
+async function drainDirectStop(session, notify) {
+  // This is explicit user-authorized cancellation, not a disconnect-triggered
+  // Stop. Keep it alive through a clean ACP EOF for a bounded interval.
+  const deadline = Date.now() + STOP_DRAIN_MS;
+  while (session.pendingInput?.stopRequested && Date.now() < deadline) {
+    const signal = AbortSignal.timeout(Math.min(STOP_SLICE_MS, Math.max(1, deadline - Date.now())));
+    if (await stopDirect(session, signal)) break;
+    await sleep(250, signal);
   }
+  if (!processAbort.signal.aborted) await publishUsage(session, AbortSignal.timeout(1500), notify);
+  if (session.pendingInput?.stopRequested) await logError(`Stop still pending for ACP session ${session.id}; will reconcile on idle/resume.`);
 }
 
 async function runDirect(session, text, automation, signal, onText, notify, toolContext = '') {
   const hash = createHash('sha256').update(text).digest('hex');
   if (session.pendingInput) {
     const pending = session.pendingInput;
-    if (pending.stopRequested) await stopDirect(session, onText);
+    if (pending.stopRequested) await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]));
     else {
       const same = pending.promptHash === hash;
       // Old versions persisted only the ID; they can still recover delivered
@@ -1026,7 +1067,7 @@ async function handlePrompt({ params, signal, client }) {
     const notify = update => client.notify(methods.client.session.update, { sessionId: params.sessionId, update });
     const onText = (text, messageId) => notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, ...(messageId ? { messageId } : {}) });
     try {
-    if (session.draining) await session.draining;
+    while (session.draining && !turnSignal.aborted) await sleep(100, turnSignal);
     await session.idleCheck;
     turnSignal.throwIfAborted();
     release = await acquireSessionLease(STATE_DIR, session.id);
@@ -1061,9 +1102,10 @@ async function handlePrompt({ params, signal, client }) {
     }
       return { stopReason: await runTurn(session, session.workerId ? raw : splitFirstPrompt(raw), turnSignal, onText) };
     } catch (error) {
-      if (direct && session.pendingInput && turnSignal.aborted && !processAbort.signal.aborted) {
-        await stopDirect(session, onText);
-        await publishUsage(session, AbortSignal.timeout(1500), notify);
+      if (release && direct && session.pendingInput && (session.abort.signal.aborted || turnSignal.aborted && !processAbort.signal.aborted)) {
+        const confirmed = await stopDirect(session, AbortSignal.timeout(STOP_SLICE_MS));
+        if (!confirmed && !processAbort.signal.aborted) await onText('Stop requested. CoS has not confirmed cancellation yet; the adapter will keep cancelling this input if it is delivered late. No new prompt will be sent until it settles.\n');
+        if (confirmed) await publishUsage(session, AbortSignal.timeout(1500), notify);
       }
       if (!turnSignal.aborted) throw error;
       return { stopReason: 'cancelled' }; // the abort landed mid-request; still a cancel, not an error
@@ -1077,6 +1119,13 @@ async function handlePrompt({ params, signal, client }) {
         session.draining = drain(session, processAbort.signal)
           .catch(error => logError(`drain session=${session.id}: ${error.message}`))
           .finally(async () => { await releaseSlot(slot); await release(); session.draining = null; });
+      } else if (release && session.pendingInput?.stopRequested) {
+        // Transfer the lease to the cancellation drain before returning the
+        // ACP prompt. T3 stays responsive but the exact pending input stays owned.
+        session.draining = drainDirectStop(session, notify)
+          .catch(error => logError(`stop drain session=${session.id}: ${error.message}`))
+          .finally(async () => { await release(); session.draining = null; });
+        await releaseSlot(slot);
       } else await releaseSlot(slot);
       if (release && session.workerId) await saveSession(session).catch(error => logError('could not save session: ' + error.message));
       if (!session.draining) await release?.();

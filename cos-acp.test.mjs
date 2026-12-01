@@ -158,6 +158,90 @@ function directAPI(replyText, { onInput, contextTokens } = {}) {
   } };
 }
 
+// The actual CoS new-chat opening is not cancellable until browser delivery
+// succeeds. Before that, even the logical session's journal may return 404.
+function delayedOpeningAPI() {
+  const api = directAPI(() => undefined);
+  let receipt, delivered = false;
+  const posts = [], stops = [];
+  return { posts, stops, stream: api.stream, deliver() {
+    assert.ok(receipt);
+    delivered = true;
+    receipt = { ...receipt, state: 'sent', delivery: 'sent', deliveredSessionId: receipt.sessionId, messageId: 'late-echo' };
+    api.append({ kind: 'user_message', inputId: receipt.id, inputDelivery: 'confirmed', messageId: receipt.messageId, turnId: receipt.messageId });
+    api.append({ kind: 'turn_start', turnId: 'late-generation' });
+  }, serve(url, body) {
+    if (url.pathname === '/v1/inputs' && body) {
+      posts.push(body);
+      assert.equal(posts.length, 1, 'cancel recovery must never submit another prompt');
+      receipt = { ...body, sessionId: body.id, state: 'queued', delivery: 'pending' };
+      return { status: 202, body: { input: receipt } };
+    }
+    if (url.pathname === '/v1/inputs') return { body: { inputs: receipt ? [receipt] : [] } };
+    if (url.pathname.endsWith('/cancel')) return { status: 409, body: { error: 'not_cancellable', input: receipt } };
+    if (url.pathname.endsWith('/stop')) {
+      assert.ok(delivered);
+      assert.equal(body.turnId, 'late-generation');
+      stops.push(body.turnId);
+      api.append({ kind: 'turn_end', turnId: body.turnId, outcome: 'stopped' });
+      return { status: 202, body: { live: { stopPending: true } } };
+    }
+    if (!delivered && url.pathname.startsWith('/v1/sessions/')) return { status: 404, body: { error: 'session_not_found' } };
+    if (delivered && url.searchParams.has('live')) {
+      const activeTurnId = stops.length ? null : 'late-generation';
+      return { body: { session: { id: receipt.sessionId, activeTurnId, contextTokens: 100 }, live: { activeTurnId, stopPending: false, recovery: [] } } };
+    }
+    return api.serve(url, body);
+  } };
+}
+
+async function eventually(predicate, ms = 5000) {
+  const deadline = Date.now() + ms;
+  while (!predicate() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(predicate());
+}
+
+test('Stop survives the ACP prompt deadline and cancels a newly opened chat delivered late', { timeout: 18000 }, async t => {
+  const api = delayedOpeningAPI();
+  const h = await harness(t, { serve: api.serve, stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STOP_SLICE_MS: '500' } });
+  const file = path.join(h.dir, 'state', h.sessionId + '.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  const prompt = h.prompt('cancel while first chat is opening');
+  await eventually(() => api.posts.length === 1);
+  h.cancel();
+  assert.equal((await prompt).result?.stopReason, 'cancelled');
+  assert.equal(read().pendingInput.stopRequested, true);
+  // Deliberately exceed the original production 6.5-second stop budget.
+  await new Promise(resolve => setTimeout(resolve, 7000));
+  api.deliver();
+  await eventually(() => read().pendingInput === null);
+  assert.deepEqual(api.stops, ['late-generation']);
+  assert.equal(api.posts.length, 1);
+  assert.equal(read().directId, api.posts[0].id);
+  assert.ok(!h.chunks().join('').includes('could not confirm Stop'));
+});
+
+test('persisted Stop is recovered on idle ACP resume without another prompt', { timeout: 10000 }, async t => {
+  const api = delayedOpeningAPI();
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-stop-resume-')), 'sessions');
+  const env = { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STOP_SLICE_MS: '500', COS_ACP_IDLE_USAGE_MS: '500' };
+  const a = await harness(t, { serve: api.serve, stream: api.stream, stateDir, env });
+  const file = path.join(stateDir, a.sessionId + '.json');
+  const read = () => JSON.parse(readFileSync(file, 'utf8'));
+  const prompt = a.prompt('cancel opening and restart');
+  await eventually(() => api.posts.length === 1);
+  a.cancel();
+  assert.equal((await prompt).result?.stopReason, 'cancelled');
+  assert.equal(read().pendingInput.stopRequested, true);
+  const exited = a.exit(); a.kill(); await exited;
+  const b = await harness(t, { serve: api.serve, stream: api.stream, stateDir, env, resumeId: a.sessionId });
+  api.deliver();
+  await eventually(() => read().pendingInput === null);
+  assert.deepEqual(api.stops, ['late-generation']);
+  assert.equal(api.posts.length, 1);
+  assert.equal(b.chunks().length, 0, 'idle recovery must not generate a new T3 answer');
+});
+
 test('advertises the CoS account model catalog and uses the selected model and effort after resume', async t => {
   const stateDir = mkdtempSync(path.join(tmpdir(), 'cos-direct-'));
   const api = directAPI(input => input.text.replace(/^<cos_acp_workspace>[\s\S]*?<\/cos_acp_workspace>\s*/, ''));

@@ -21,6 +21,12 @@ The automated regression suite uses fake CoS control APIs and real ACP stdio. Th
 
 v1.2.1 adds focused real-ACP-stdio regressions against isolated fake CoS endpoints: buffered response continuity with a boundaryless compaction successor, and Stop targeting the resumed generation rather than a superseded turn. The idle reset test now deliberately supplies a stale pre-compaction API snapshot, and the recovery ledger test exercises repeated reconnects and explicit acknowledgement. All 40 tests passed in the installation; the earlier native T3 live evidence above remains unchanged. A fresh v1.2.1 ACP process also resumed an isolated copy of the actual compacted session mapping, emitting the completed compaction and estimated usage of 68,275 / 533,333 with threshold 400,000. No input was submitted and the original mapping was byte-for-byte unchanged.
 
+### v1.2.2: Stop during initial browser delivery
+
+The actual failure involved Stop while CoS was still opening a new chat. The public API explicitly refuses cancellation during that interval, and T3's finite cancellation deadline expires before slow browser pickup can finish. The adapter now retains a durable explicit Stop intent and drains the exact pending input after the ACP prompt returns. Focused regression tests delay delivery beyond the old cancellation timeout and verify Stop recovery after an adapter restart without submitting another prompt. The full installation suite passed 42/42.
+
+A separate actual T3 smoke thread was interrupted approximately 90 ms after CoS admission, while the input was queued, unoffered and unauthorized. The adapter continued tracking it after the T3 interruption. Browser delivery occurred approximately 15.9 seconds after admission; CoS recorded the matching generation as stopped approximately 1.4 seconds after delivery. After 17.3 seconds from the interrupt, the pending input was cleared, both live and stored active generation IDs were null, and T3 recorded the run as interrupted. A subsequent prompt completed with its expected verification marker in the same T3 thread and logical CoS session; the journal contains one stopped and one completed turn, with no pending input. These are actual single-run observations, not latency guarantees. No active user thread or CoS application was restarted for this test.
+
 The temporary T3 clients used only orchestration read/operate scopes and were revoked after each switch. No credentials, session IDs, prompts, local journals, or user-specific configuration are included in this repository.
 
 ## Timing
