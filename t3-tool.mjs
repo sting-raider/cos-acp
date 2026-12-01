@@ -2,8 +2,8 @@
 import net from 'node:net';
 
 const [address, action, server, tool] = process.argv.slice(2);
-if (!address || !['servers', 'recovery', 'list', 'schema', 'call', 'resources', 'resource-templates', 'read-resource', 'prompts', 'get-prompt'].includes(action) || (!['servers', 'recovery'].includes(action) && !server) || (['call', 'schema', 'read-resource', 'get-prompt'].includes(action) && !tool)) {
-  console.error('Usage: node t3-tool.mjs <socket> servers | recovery | list <server> | schema <server> <tool> | call <server> <tool> | resources <server> | resource-templates <server> | read-resource <server> <uri> | prompts <server> | get-prompt <server> <name> (JSON arguments on stdin for call/get-prompt)');
+if (!address || !['servers', 'recovery', 'ack-recovery', 'list', 'schema', 'call', 'resources', 'resource-templates', 'read-resource', 'prompts', 'get-prompt'].includes(action) || (!['servers', 'recovery'].includes(action) && !server) || (['call', 'schema', 'read-resource', 'get-prompt'].includes(action) && !tool)) {
+  console.error('Usage: node t3-tool.mjs <socket> servers | recovery | ack-recovery <toolCallId> | list <server> | schema <server> <tool> | call <server> <tool> | resources <server> | resource-templates <server> | read-resource <server> <uri> | prompts <server> | get-prompt <server> <name> (JSON arguments on stdin for call/get-prompt)');
   process.exit(2);
 }
 let args = {};

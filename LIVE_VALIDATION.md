@@ -19,6 +19,8 @@ The automated regression suite uses fake CoS control APIs and real ACP stdio. Th
 | New focused regressions (v1.2) | 38/38 tests pass, including competing ACP processes, restart across two consecutive compactions, superseded-conversation preflight, idle token reset, tool recovery ledger, telemetry redaction, transport EOF, remapped cursor, confirmed undelivered opening, and streamable HTTP MCP image results. |
 | Read-only live ACP resume (v1.2.0) | Fresh ACP stdio process resumed a copy of a real session mapping with two underlying chats and a committed compaction. Received real `compaction_update` and estimated `usage_update` (385,483 / 533,333; auto threshold 400,000); logical mapping retained. No input POST or change to the original state. |
 
+v1.2.1 adds focused real-ACP-stdio regressions against isolated fake CoS endpoints: buffered response continuity with a boundaryless compaction successor, and Stop targeting the resumed generation rather than a superseded turn. The idle reset test now deliberately supplies a stale pre-compaction API snapshot, and the recovery ledger test exercises repeated reconnects and explicit acknowledgement. All 40 tests passed in the installation; the earlier native T3 live evidence above remains unchanged. A fresh v1.2.1 ACP process also resumed an isolated copy of the actual compacted session mapping, emitting the completed compaction and estimated usage of 68,275 / 533,333 with threshold 400,000. No input was submitted and the original mapping was byte-for-byte unchanged.
+
 The temporary T3 clients used only orchestration read/operate scopes and were revoked after each switch. No credentials, session IDs, prompts, local journals, or user-specific configuration are included in this repository.
 
 ## Timing

@@ -243,6 +243,10 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
         let result;
         if (req.action === 'servers') result = [...supported.keys()];
         else if (req.action === 'recovery') result = ledger?.recovery ?? [];
+        else if (req.action === 'ack-recovery' && typeof req.server === 'string' && ledger) {
+          await ledger.acknowledge(req.server);
+          result = { acknowledged: req.server };
+        }
         else if (req.action === 'list') result = (await list(req.server)).map(({ name, description }) => ({ name, description }));
         else if (req.action === 'schema') result = (await list(req.server)).find(tool => tool.name === req.tool) ?? null;
         else if (req.action === 'resources') result = await list(req.server, 'resources/list', 'resources');
@@ -255,8 +259,9 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
           const transport = getClient(req.server);
           const name = `mcp__${req.server}__${req.tool}`;
           const privateCall = /secret|credential|token|password|auth/i.test(req.tool);
-          call = { toolCallId: randomUUID(), name, title: `${req.server}: ${req.tool}`, privateCall };
-          await ledger?.started(call);
+          const pendingCall = { toolCallId: randomUUID(), name, title: `${req.server}: ${req.tool}`, privateCall };
+          await ledger?.started(pendingCall);
+          call = pendingCall;
           await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: safeTelemetry(req.args) } : {}) });
           active.throwIfAborted();
           const raw = await transport.request('tools/call', { name: req.tool, arguments: req.args });

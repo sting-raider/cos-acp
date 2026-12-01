@@ -28,20 +28,29 @@ export async function openToolLedger(root, sessionId, notify) {
     chain = result.catch(() => {});
     return result;
   };
-  const recovery = [];
+  const recovered = new Map();
   for (const entry of entries.values()) {
     const known = ['completed', 'failed'].includes(entry.status);
     const status = known ? entry.status : 'failed';
     const note = known ? 'Native MCP operation reached a terminal result before disconnect; inspect T3 for its result.'
       : 'Native MCP operation was interrupted by a connection loss. Its remote outcome is unknown; inspect the native state before retrying. It was not replayed by the adapter.';
-    recovery.push({ toolCallId: entry.toolCallId, name: entry.name, status: known ? status : 'unknown', note });
-    await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: entry.toolCallId, title: entry.title, status,
-      content: [{ type: 'content', content: { type: 'text', text: note } }], _meta: { recovered: true, outcomeUnknown: !known } });
-    await change(() => entries.delete(entry.toolCallId));
+    recovered.set(entry.toolCallId, { toolCallId: entry.toolCallId, name: entry.name, status: known ? status : 'unknown', note });
+    if (!entry.recoveryNotified) {
+      await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: entry.toolCallId, title: entry.title, status,
+        content: [{ type: 'content', content: { type: 'text', text: note } }], _meta: { recovered: true, outcomeUnknown: !known } });
+      await change(() => { entry.recoveryNotified = true; });
+    }
   }
   return {
-    recovery,
-    started(call) { return change(() => entries.set(call.toolCallId, { toolCallId: call.toolCallId, name: call.name, title: call.title, status: 'in_progress' })); },
+    get recovery() { return [...recovered.values()]; },
+    acknowledge(id) { return change(() => {
+      if (!recovered.has(id)) throw new Error('No recovered native operation with that ID in this session');
+      entries.delete(id); recovered.delete(id);
+    }); },
+    started(call) { return change(() => {
+      if (entries.size >= 256) throw new Error('Native tool recovery ledger is full; inspect and acknowledge recovered operations before calling more tools.');
+      entries.set(call.toolCallId, { toolCallId: call.toolCallId, name: call.name, title: call.title, status: 'in_progress' });
+    }); },
     finished(id, status) { return change(() => { const entry = entries.get(id); if (entry) entry.status = status; }); },
     reported(id) { return change(() => entries.delete(id)); },
   };

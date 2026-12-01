@@ -431,12 +431,68 @@ test('subsequent prompt waits through superseded conversation and busy compactio
   assert.equal(api.inputs[0].sessionId, api.inputs[1].sessionId);
 });
 
+test('buffered automation retains pre-compaction text and settles a boundaryless successor', { timeout: 10000 }, async t => {
+  let finalTime;
+  const api = directAPI(() => undefined, { onInput(_, { append, turnId }) {
+    append({ kind: 'assistant_message', turnId, messageId: 'before', final: false, message: { text: 'Before reset' } });
+    append({ kind: 'turn_end', turnId, outcome: 'stopped' });
+    append({ kind: 'user_message', messageId: 'h', message: { text: '[[CLF-HANDOFF:buffered]]' } });
+    append({ kind: 'turn_start', turnId: 'brief' });
+    append({ kind: 'assistant_message', turnId: 'brief', final: true, message: { text: 'INTERNAL' } });
+    append({ kind: 'turn_end', turnId: 'brief', outcome: 'completed' });
+    append({ kind: 'handoff', reason: 'compact and resume' });
+    finalTime = Date.now();
+    append({ kind: 'user_message', messageId: 'r', turnId: 'r', time: finalTime - 1, message: { text: '[[CLF-RESUME:buffered]]' } });
+    append({ kind: 'assistant_message', messageId: 'after', time: finalTime, final: true, message: { text: 'COS_LOOP_BLOCKED\nAfter reset' } });
+  } });
+  const h = await harness(t, { stream: api.stream, serve(url, body) {
+    if (url.searchParams.has('live') && url.pathname.startsWith('/v1/sessions/')) return { body: { session: { activeTurnId: null, lastAssistantFinalAt: finalTime }, live: { activeTurnId: null, recovery: [] } } };
+    return api.serve(url, body);
+  } });
+  assert.equal((await h.prompt('/loop task')).result?.stopReason, 'end_turn');
+  assert.equal(h.chunks().join('').trim(), 'Before reset\n\nAfter reset');
+  assert.equal(api.inputs.length, 1);
+});
+
+test('Stop targets the resumed generation instead of a superseded compaction turn', { timeout: 10000 }, async t => {
+  let resume, started;
+  const ready = new Promise(resolve => started = resolve);
+  const api = directAPI(() => undefined, { onInput(_, { append, turnId }) {
+    append({ kind: 'turn_end', turnId, outcome: 'stopped' });
+    append({ kind: 'user_message', messageId: 'h', message: { text: '[[CLF-HANDOFF:stop-chain]]' } });
+    append({ kind: 'turn_start', turnId: 'brief' });
+    append({ kind: 'turn_end', turnId: 'brief', outcome: 'completed' });
+    resume = () => {
+      append({ kind: 'handoff', reason: 'compact and resume' });
+      append({ kind: 'user_message', messageId: 'r', message: { text: '[[CLF-RESUME:stop-chain]]' } });
+      append({ kind: 'turn_start', turnId: 'successor' });
+    };
+    started();
+  } });
+  let resumed = false;
+  const h = await harness(t, { stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50' }, serve(url, body) {
+    if (url.searchParams.has('live') && url.pathname.startsWith('/v1/sessions/')) {
+      const activeTurnId = api.stops.length ? null : resumed ? 'successor' : null;
+      return { body: { session: { activeTurnId }, live: { activeTurnId, job: { busy: !api.stops.length }, recovery: [] } } };
+    }
+    return api.serve(url, body);
+  } });
+  const prompt = h.prompt('stop after compaction'); await ready;
+  h.cancel();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  resumed = true; resume();
+  assert.equal((await prompt).result?.stopReason, 'cancelled');
+  assert.deepEqual(api.stops, ['successor']);
+  assert.equal(api.inputs.length, 1);
+  assert.equal(JSON.parse(readFileSync(path.join(h.dir, 'state', h.sessionId + '.json'), 'utf8')).pendingInput, null);
+});
+
 test('idle usage emits a committed compaction reset instead of lifetime token total', { timeout: 10000 }, async t => {
   const api = directAPI(() => 'OK', { contextTokens: 401000 });
   let compacted = false;
   const h = await harness(t, { env: { COS_ACP_IDLE_USAGE_MS: '500' }, config: { sessions: { limitTokens: 533333 }, compaction: { auto: true, autoTokens: 400000 } }, serve(url, body) {
     if (compacted && url.pathname.startsWith('/v1/sessions/') && !url.pathname.endsWith('/events'))
-      return { body: { session: { estimatedTokens: 445000 } } };
+      return { body: { session: { conversationId: 'old', contextTokens: 401000, estimatedTokens: 445000 } } };
     return api.serve(url, body);
   } });
   assert.equal((await h.prompt('first')).result?.stopReason, 'end_turn');
@@ -444,12 +500,14 @@ test('idle usage emits a committed compaction reset instead of lifetime token to
   const metaDir = path.join(h.dir, 'sessions', sid);
   mkdirSync(metaDir, { recursive: true });
   compacted = true;
-  writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ id: sid, chatIds: ['old', 'new'], contextTokens: 44000, estimatedTokens: 445000, lastCommittedResumeHandoffId: 'idle-compact' }));
+  writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ id: sid, conversationId: 'new', chatIds: ['old', 'new'], contextTokens: 44000, estimatedTokens: 445000, lastCommittedResumeHandoffId: 'idle-compact' }));
   const until = Date.now() + 5000;
   while (!h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 44000) && Date.now() < until) await new Promise(r => setTimeout(r, 100));
   assert.ok(h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 44000 && u.size === 533333 && u._meta.estimated));
   assert.ok(h.updates().some(u => u.sessionUpdate === 'compaction_update' && u.compactionId === 'idle-compact'));
   assert.ok(!h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 445000));
+  const resetIndex = h.updates().findIndex(u => u.sessionUpdate === 'compaction_update');
+  assert.ok(!h.updates().slice(resetIndex).some(u => u.sessionUpdate === 'usage_update' && u.used === 401000));
   assert.equal(api.inputs.length, 1);
 });
 
@@ -466,6 +524,15 @@ test('native tool crash ledger recovers uncertain status without storing or repl
   assert.deepEqual(b.recovery.map(x => x.status), ['unknown', 'completed']);
   assert.ok(updates.some(u => u.toolCallId === 'call-1' && u._meta.outcomeUnknown));
   assert.ok(updates.some(u => u.toolCallId === 'call-2' && u.status === 'completed'));
+  const count = updates.length;
+  const c = await openToolLedger(root, id, async u => updates.push(u));
+  assert.deepEqual(c.recovery, b.recovery);
+  assert.equal(updates.length, count, 'reconnect does not repeat the recovery notification');
+  await assert.rejects(c.acknowledge('another-session-call'), /No recovered native operation/);
+  await c.acknowledge('call-1');
+  const d = await openToolLedger(root, id, async u => updates.push(u));
+  assert.deepEqual(d.recovery.map(x => x.toolCallId), ['call-2']);
+  await d.acknowledge('call-2');
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), []);
 });
 

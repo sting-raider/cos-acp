@@ -473,6 +473,7 @@ async function localContextSettings(id) {
     threshold: config.compaction?.auto === true ? config.compaction.autoTokens : undefined,
     compactionId: meta.id === id ? meta.lastCommittedResumeHandoffId : undefined,
     currentTokens: meta.id === id ? meta.contextTokens : undefined,
+    conversationId: meta.id === id ? meta.conversationId : undefined,
     compacted: meta.id === id && (Boolean(meta.lastCommittedResumeHandoffId) || meta.chatIds?.length > 1) };
 }
 
@@ -482,13 +483,15 @@ async function publishUsage(session, signal, notify, id = session.directId, { on
     const info = providedInfo ?? (await cos(`/v1/sessions/${id}`, undefined,
       AbortSignal.any([signal, AbortSignal.timeout(1000)]))).session;
     const local = await localContextSettings(id);
-    const used = info?.contextTokens ?? local.currentTokens ?? (local.compacted ? undefined : info?.estimatedTokens);
+    // A local handoff can commit while an API read is in flight. Never pair
+    // the successor's reset with the superseded conversation's token count.
+    const stale = local.conversationId && info?.conversationId && local.conversationId !== info.conversationId;
+    const used = stale ? local.currentTokens : info?.contextTokens ?? local.currentTokens ?? (local.compacted ? undefined : info?.estimatedTokens);
     if (!Number.isFinite(used) || used < 0) return false;
     const { size, source } = contextWindowFor(session, { ...info, configuredLimit: local.configuredLimit });
-    if (typeof local.compactionId === 'string' && local.compactionId !== session.compactionId) {
+    const reset = typeof local.compactionId === 'string' && local.compactionId !== session.compactionId;
+    if (reset) {
       await notify({ sessionUpdate: 'compaction_update', compactionId: local.compactionId, status: 'completed' });
-      session.compactionId = local.compactionId;
-      await saveSession(session);
     }
     // T3 accepts size=0 as unknown and still displays the token count.
     const update = {
@@ -497,7 +500,13 @@ async function publishUsage(session, signal, notify, id = session.directId, { on
         ...(Number.isSafeInteger(local.threshold) && local.threshold > 0 ? { autoCompactThreshold: local.threshold } : {}) },
     };
     const signature = JSON.stringify(update);
-    if (!onlyChanged || signature !== session.lastUsageSignature) await notify(update);
+    if (reset || !onlyChanged || signature !== session.lastUsageSignature) await notify(update);
+    if (reset) {
+      // Persist the reset only after both notifications have been emitted.
+      const previous = session.compactionId;
+      session.compactionId = local.compactionId;
+      try { await saveSession(session); } catch (error) { session.compactionId = previous; throw error; }
+    }
     session.lastUsageSignature = signature;
     return true;
   } catch { /* usage is optional; it must never block a completed answer */ }
@@ -654,7 +663,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
   const initialFrom = Number.isSafeInteger(input.from) && input.from >= 0 ? input.from : 0;
   let outbox = initialOutbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, liveUnknown = false, lastFullRead = 0;
   let streaming = false, connecting = false, lastConnect = 0, changed = false, wake;
-  let stopSent = false, stoppedAt, lastTurnId, orphanSettledAt, orphanKey, deliveryLogged = false;
+  let stopSent = false, stoppedAt, lastTurnId, lastUserId, orphanSettledAt, orphanKey, deliveryLogged = false;
   const signalChange = () => { changed = true; wake?.(); };
   const connect = () => {
     if (connecting || Date.now() - lastConnect < DIRECT_RECONCILE_MS) return;
@@ -704,16 +713,29 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         }
         match = journal.match(input, outbox);
       }
-      const original = match;
+      let original = match;
       if (!original.user && initialFrom > 0 && (outbox?.state === 'sent' || input.accepted && Date.now() - (deadline - DIRECT_PICKUP_MS) > 5000) && Date.now() - lastFullRead >= 30000) {
         // A journal rewrite or a stale cursor must not strand an input. Once
         // delivery is confirmed, reconcile from the origin if the echo is absent.
         lastFullRead = Date.now();
         from = await reconcileJournal(input.sessionId, journal, signal, attempt);
-        match = journal.match(input, outbox);
+        original = match = journal.match(input, outbox);
       }
       match = journal.continuation(match);
       const { user, turnId, answer, end, events } = match;
+      const userId = user?.messageId ?? user?.position;
+      if (lastTurnId !== turnId || lastUserId !== userId) {
+        lastTurnId = turnId; lastUserId = userId;
+        endedAt = stoppedAt = undefined; stopSent = false;
+        live = undefined; liveUnknown = false; lastLiveRead = 0;
+        orphanSettledAt = orphanKey = undefined;
+      }
+      // Include stopped segments even when the successor has no boundaries.
+      // Buffered callers need the complete logical reply, not only its tail.
+      const prior = match.segments.slice(0, -1).flatMap(segment => (segment.events ?? [])
+        .filter(e => e.kind === 'assistant_message').map(displayMessage)).filter(Boolean);
+      const combined = tail => [...prior, tail].filter(Boolean).join('\n\n');
+      if (!stopping) { for (const segment of match.segments) await updates(segment.events); }
       if (!turnId && match.orphanFinal && outbox?.state === 'sent' && outbox.delivery === 'sent') {
         const final = match.orphanFinal;
         const key = `${final.messageId}:${final.seq}`;
@@ -728,27 +750,32 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
             Number.isFinite(final.time) && Number.isFinite(info.lastAssistantFinalAt) && info.lastAssistantFinalAt >= final.time;
           if (settled) orphanSettledAt ??= Date.now();
           else orphanSettledAt = undefined;
+          // SSE may have supplied a newer user, turn boundary or message
+          // revision during the asynchronous live-state read.
+          const latest = journal.continuation(journal.match(input, outbox));
+          const unchanged = !latest.turnId && latest.user?.messageId === user?.messageId &&
+            latest.orphanFinal?.messageId === final.messageId && latest.orphanFinal?.seq === final.seq;
+          if (!unchanged) { orphanSettledAt = undefined; continue; }
           if (settled && Date.now() - orphanSettledAt >= 1000) {
             if (!stopping) await updates(match.orphanEvents);
             timing('settled-final-without-boundaries', input);
             await finishInput(session, input, Math.max(from, (final.seq ?? 0) + 1), true);
-            return stopping ? { stopReason: 'cancelled' } : { stopReason: 'end_turn', answer: match.orphanEvents.map(displayMessage).filter(Boolean).join('\n\n') };
+            const tail = match.orphanEvents.map(displayMessage).filter(Boolean).join('\n\n');
+            return stopping ? { stopReason: 'cancelled' } : { stopReason: 'end_turn', answer: combined(tail), finalSegment: tail };
           }
         }
       } else { orphanSettledAt = orphanKey = undefined; }
-      if (lastTurnId !== turnId) { lastTurnId = turnId; endedAt = stoppedAt = undefined; stopSent = false; }
       if (!user && (outbox?.state === 'failed' || outbox?.delivery === 'not_sent' && outbox?.state === 'cancelled')) {
         await finishInput(session, input, from, false);
         if (stopping) return { stopReason: 'cancelled' };
         throw new Error(`CoS did not send the message${outbox.error ? ` (${outbox.error})` : '.'}`);
       }
-      if (!stopping) { for (const segment of match.segments) await updates(segment.events); }
       if (!stopping && user && Date.now() - lastUsage >= 5000) {
         lastUsage = Date.now();
         await publishUsage(session, signal, notify, input.sessionId);
       }
       if (end) endedAt ??= Date.now();
-      if ((match.pending || end?.outcome === 'stopped') && Date.now() - lastLiveRead >= (stopping ? 500 : 3000)) {
+      if ((match.pending || end?.outcome === 'stopped' || stopping && match.continued && !end) && Date.now() - lastLiveRead >= (stopping ? 500 : 3000)) {
         lastLiveRead = Date.now();
         const detail = await readLive(input.sessionId, signal);
         live = detail?.live;
@@ -786,7 +813,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         await finishInput(session, input, from, true);
         if (stopping || end.outcome === 'stopped') return { stopReason: 'cancelled' };
         if (end.outcome !== 'completed') throw new Error(`CoS turn ended with ${end.outcome ?? 'unknown outcome'}.`);
-        return { answer, stopReason: 'end_turn' };
+        return { answer: combined(answer), finalSegment: answer, stopReason: 'end_turn' };
       }
       if (endedAt && Date.now() - endedAt >= REPLY_SETTLE_MS) {
         await finishInput(session, input, from, true);
@@ -794,7 +821,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         // next input arrives before its final message is captured. Preserve the
         // already streamed answer rather than reporting an erroneous failure.
         const partial = events?.filter(e => e.kind === 'assistant_message').map(displayMessage).filter(Boolean).join('\n\n');
-        if (end?.outcome === 'completed' && partial) return { answer: partial, stopReason: 'end_turn' };
+        if (end?.outcome === 'completed' && partial) return { answer: combined(partial), finalSegment: partial, stopReason: 'end_turn' };
         throw new Error('CoS finished the turn without a recorded final reply.');
       }
       if (stopping && turnId && !end && !stopSent) {
@@ -897,9 +924,10 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
     }
     const result = await waitForInput(session, input, signal, onText, { notify, buffered: Boolean(automation), initialOutbox: receipt });
     if (result.stopReason === 'cancelled') return 'cancelled';
-    const lines = result.answer.trimStart().split('\n');
+    const tail = result.finalSegment ?? result.answer;
+    const lines = tail.trimStart().split('\n');
     const terminal = automation && (marker ? [marker, `${marker}_BLOCKED`] : ['COS_LOOP_BLOCKED']).includes(lines[0].trim());
-    const reply = (terminal ? lines.slice(1).join('\n') : result.answer).trimEnd();
+    const reply = (terminal ? result.answer.slice(0, result.answer.length - tail.length) + lines.slice(1).join('\n') : result.answer).trimEnd();
     if (automation && reply) await onText(reply + '\n\n');
     await publishUsage(session, signal, notify);
     if (!automation || terminal) return 'end_turn';
@@ -1028,7 +1056,7 @@ async function handlePrompt({ params, signal, client }) {
       const toolContext = relay ? `<cos_acp_tools>\nUse the CoS terminal to call the actual T3 MCP servers for this thread. These commands are session-scoped and use the existing T3 permissions. Available servers: ${relay.names.join(', ')}.\nDiscover: ${prefix} list t3-code (or another listed server).\nSchema: ${prefix} schema t3-code orchestrator_capabilities\nCall: ${process.platform === 'win32' ? "'{}' | " : "printf '%s' '{}' | "}${prefix} call t3-code orchestrator_capabilities\nReplace the server, tool and JSON arguments with the requested operation. Read the tool schema first. Do not expose credentials, use this route outside the current thread, or bypass confirmation requirements. The ordinary T3 terminal fallback environment may not exist in CoS. If this active turn is compacted, retain these exact relay commands and any in-flight tool operation identities in the handoff; do not repeat an uncertain mutation. A later user prompt supplies a fresh relay address.\nWorking directory: ${session.cwd ?? '(not provided)'}\n</cos_acp_tools>` : '';
       const workspaceContext = `<cos_acp_workspace>\nT3 working directory: ${session.cwd ?? '(not provided)'}\n${session.additionalDirectories?.length ? 'Additional T3 workspace roots: ' + session.additionalDirectories.join('; ') + '\n' : ''}Use these paths with CoS tools, following the existing CoS and T3 workspace permissions.\n</cos_acp_workspace>`;
       const skillContext = selectedSkillContext(raw, session.skills ?? []);
-      const recoveryContext = ledger.recovery.length ? `<cos_acp_tool_recovery>\nPreviously interrupted native MCP operations: ${JSON.stringify(ledger.recovery)}. Do not repeat a mutation with an uncertain outcome without inspecting the native state first.\n</cos_acp_tool_recovery>` : '';
+      const recoveryContext = ledger.recovery.length ? `<cos_acp_tool_recovery>\nPreviously interrupted native MCP operations: ${JSON.stringify(ledger.recovery)}. Do not repeat a mutation with an uncertain outcome without inspecting the native state first. ${prefix ? `Inspect recovery records with ${prefix} recovery and acknowledge a specific record only after resolving it with ${prefix} ack-recovery <toolCallId>.` : 'Recovery records remain durable until a relay is available to acknowledge them.'}\n</cos_acp_tool_recovery>` : '';
       return { stopReason: await runDirect(session, raw, automation, turnSignal, onText, notify, [workspaceContext, skillContext, toolContext, recoveryContext].filter(Boolean).join('\n\n')) };
     }
       return { stopReason: await runTurn(session, session.workerId ? raw : splitFirstPrompt(raw), turnSignal, onText) };
