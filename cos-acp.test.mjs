@@ -1017,6 +1017,37 @@ test('Goal asks for another turn and ends when the CoS reply confirms completion
   assert.deepEqual(h.chunks(), ['In progress.\n\n', 'Complete.\n\n']);
 });
 
+for (const [mode, completedBeforeResume] of [['goal', false], ['goal', true], ['loop', false]]) {
+  test(`${mode} handles a ${completedBeforeResume ? 'terminal' : 'nonterminal'} pending reply after reconnect`, { timeout: 10000 }, async t => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'cos-automation-resume-'));
+    const prompt = `/${mode} Continue the work`;
+    let firstInput, admitted;
+    const ready = new Promise(resolve => { admitted = resolve; });
+    const markerOf = input => input.text.match(/COS_GOAL_DONE_[a-f0-9-]{36}/)?.[0];
+    const api = directAPI((input, number) => {
+      if (number === 1) return;
+      assert.match(input.text, /Continue from your last result/);
+      assert.equal(markerOf(input), markerOf(firstInput));
+      return `${markerOf(input) ?? 'COS_LOOP_BLOCKED'}\nFinished.`;
+    }, { onInput: (input, turn) => { firstInput ??= input; admitted(turn); } });
+
+    const a = await harness(t, { serve: api.serve, stateDir });
+    void a.prompt(prompt);
+    const { append, turnId } = await ready;
+    const exited = a.exit();
+    a.kill();
+    await exited;
+    append({ kind: 'assistant_message', turnId, final: true,
+      message: { text: completedBeforeResume ? `${markerOf(firstInput)}\nFinished.` : 'Step one.' } });
+    append({ kind: 'turn_end', turnId, outcome: 'completed' });
+
+    const b = await harness(t, { serve: api.serve, stateDir, resumeId: a.sessionId });
+    assert.equal((await b.prompt(prompt)).result?.stopReason, 'end_turn');
+    assert.equal(api.inputs.length, completedBeforeResume ? 1 : 2);
+    assert.deepEqual(b.chunks(), completedBeforeResume ? ['Finished.\n\n'] : ['Step one.\n\n', 'Finished.\n\n']);
+  });
+}
+
 test('T3 Stop stops the current CoS loop turn and prevents another follow-up', async t => {
   let active;
   const started = new Promise(resolve => { active = resolve; });

@@ -926,24 +926,42 @@ async function stopDirect(session, signal) {
 
 // Only an explicitly stopped, durably recorded input may be reconciled by
 // this process. It never submits prompts or attaches to a different input.
-function launchStopWatchdog(session) {
+async function launchStopWatchdog(session) {
   const input = session.pendingInput;
-  if (!STOP_WATCHDOG || !input?.stopRequested || session.stopWatchdogId === input.id) return;
+  if (!STOP_WATCHDOG || !input?.stopRequested) return false;
+  if (session.stopWatchdogId === input.id) return true;
   session.stopWatchdogId = input.id;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(APPDATA|LOCALAPPDATA|USERPROFILE|HOME|XDG_CONFIG_HOME|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|PATH|COS_DATA_DIR|COS_ACP_STATE_DIR|COS_ACP_DIRECT_POLL_MS|COS_ACP_STOP_SLICE_MS|COS_ACP_STOP_WATCHDOG_MS)$/i.test(key)));
   try {
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), '--recover-stop', session.id, input.id], {
-      env, detached: true, windowsHide: true, stdio: 'ignore', shell: false,
+      env, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'], shell: false,
     });
-    child.on('error', () => { session.stopWatchdogId = null; void logError(`Unable to launch Stop recovery for ACP session ${session.id}.`); });
+    // Detach the startup channel as soon as the helper confirms it has read
+    // the durable Stop. The normal ACP response never waits for CoS delivery.
+    const ready = await new Promise(resolve => {
+      const timer = setTimeout(() => finish(false), 2000);
+      function finish(ready) { clearTimeout(timer); resolve(ready); }
+      child.once('message', message => finish(message === input.id));
+      child.on('error', () => finish(false));
+      child.once('exit', () => {
+        if (session.stopWatchdogId === input.id) session.stopWatchdogId = null;
+        finish(false);
+      });
+    });
+    if (child.connected) child.disconnect();
     child.unref();
-  } catch { session.stopWatchdogId = null; void logError(`Unable to launch Stop recovery for ACP session ${session.id}.`); }
+    if (ready) return true;
+  } catch { /* The in-process drain and durable resume are still available. */ }
+  session.stopWatchdogId = null;
+  void logError(`Detached Stop recovery did not acknowledge ACP session ${session.id}; Stop remains durable.`);
+  return false;
 }
 
 async function recoverStopOnly(id, inputId) {
   if (!/^[a-z0-9-]{8,64}$/i.test(id ?? '') || !/^[a-z0-9-]{8,64}$/i.test(inputId ?? '')) return;
   const deadline = Date.now() + STOP_WATCHDOG_MS;
   const signal = AbortSignal.timeout(STOP_WATCHDOG_MS);
+  let acknowledged = false;
   while (!signal.aborted && Date.now() < deadline) {
     let release;
     try {
@@ -951,6 +969,10 @@ async function recoverStopOnly(id, inputId) {
       // any mutation; an active provider may have already settled this input.
       const hint = await loadSession(id);
       if (!hint?.pendingInput?.stopRequested || hint.pendingInput.id !== inputId) return;
+      if (!acknowledged && process.connected) {
+        process.send(inputId, () => {}); // A parent that already exited cannot prevent recovery.
+        acknowledged = true;
+      }
       release = await acquireSessionLease(STATE_DIR, id);
       const session = await loadSession(id);
       if (!session?.pendingInput?.stopRequested || session.pendingInput.id !== inputId) return;
@@ -976,25 +998,21 @@ async function drainDirectStop(session, notify) {
   if (session.pendingInput?.stopRequested) await logError(`Stop still pending for ACP session ${session.id}; will reconcile on idle/resume.`);
 }
 
-async function runDirect(session, text, automation, signal, onText, notify, toolContext = '') {
-  const hash = createHash('sha256').update(text).digest('hex');
-  if (session.pendingInput) {
-    const pending = session.pendingInput;
-    if (pending.stopRequested) await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]));
-    else {
-      const same = pending.promptHash === hash;
-      // Old versions persisted only the ID; they can still recover delivered
-      // inputs. New versions additionally recover a crash before POST.
-      const receipt = !pending.accepted && pending.submission ? await submitPending(session, pending, signal, onText) : undefined;
-      const recovered = await waitForInput(session, pending, signal, same ? onText : () => {},
-        { notify: same ? notify : undefined, buffered: !same, initialOutbox: receipt });
-      if (same) {
-        await publishUsage(session, signal, notify);
-        return recovered.stopReason;
-      }
+async function savedGoalMarker(session, input) {
+  if (input.goalMarker) return input.goalMarker;
+  // Older pending inputs carried the marker only in the submitted prompt.
+  let prompt = input.submission?.text ?? '';
+  const file = prompt.match(/Read the local text file (.+) in full \(page through it if needed\), then carry out the request\. This file is the original prompt, not a replacement summary\.$/)?.[1];
+  if (file) {
+    const name = path.basename(file);
+    if (/^[a-f0-9]{64}\.txt$/.test(name) && file === path.join(path.dirname(STATE_DIR), 'payloads', session.id, name)) {
+      prompt = await fs.readFile(file, 'utf8').catch(() => '');
     }
-    if (session.pendingInput) throw new Error('The previous CoS message is still pending. Wait for it to settle or stop it in CoS before sending another.');
   }
+  return prompt.match(/^Work toward this goal and verify the result\. Only once the goal is met, start your final reply with (COS_GOAL_DONE_[a-f0-9-]{36}) on a line by itself\./m)?.[1];
+}
+
+async function sendDirectTurn(session, text, { hash, marker, toolContext, signal, onText, notify, buffered }) {
   if (session.catalogStale) {
     const catalog = await readCatalog();
     if (!catalog.length) throw new Error('CoS account model catalog is unavailable. Existing context is preserved; retry when the browser reconnects.');
@@ -1006,41 +1024,62 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
     throw new Error('The selected model is unavailable in CoS. Refresh the account model catalog or choose an available model.');
   }
   const selection = session.model === DEFAULT_MODEL ? {} : { model: session.model, reasoningEffort: session.effort };
-  const marker = automation?.mode === 'goal' ? `COS_GOAL_DONE_${randomUUID()}` : null;
+  signal.throwIfAborted();
+  let payload = toolContext ? `${toolContext}\n\n${text}` : text;
+  if (payload.length > 64_000) {
+    // Keep large T3 handoffs intact without exceeding the direct-input limit.
+    const file = await writePayload(session.id, text, 'txt');
+    payload = `${toolContext}\n\nThe complete T3 request and context handoff exceed the CoS direct message limit. Read the local text file ${file} in full (page through it if needed), then carry out the request. This file is the original prompt, not a replacement summary.`.trim();
+  }
+  // Let any compaction bind its successor conversation before posting.
+  if (session.directId) {
+    const info = await waitForSessionReady(session.directId, signal);
+    await publishUsage(session, signal, notify, session.directId, { info });
+  }
+  signal.throwIfAborted();
+  const id = randomUUID();
+  const input = { id, sessionId: session.directId ?? id, promptHash: hash, goalMarker: marker ?? undefined,
+    from: Math.max(0, (session.cursor ?? 0) - 32),
+    submission: { id, ...(session.directId ? { sessionId: session.directId } : {}), text: payload, ...selection }, accepted: false };
+  session.pendingInput = input;
+  await saveSession(session);
+  let receipt;
+  try {
+    receipt = await submitPending(session, input, signal, onText);
+  } catch (error) {
+    if (!isTransient(error) && !['id_conflict', 'not_delivered'].includes(error.code)) await finishInput(session, input, 0, false);
+    throw error;
+  }
+  return waitForInput(session, input, signal, onText, { notify, buffered, initialOutbox: receipt });
+}
+
+async function runDirect(session, text, automation, signal, onText, notify, toolContext = '') {
+  const hash = createHash('sha256').update(text).digest('hex');
+  let recovered, previousMarker;
+  if (session.pendingInput) {
+    const pending = session.pendingInput;
+    if (pending.stopRequested) await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]));
+    else {
+      const same = pending.promptHash === hash;
+      if (same && automation?.mode === 'goal') previousMarker = await savedGoalMarker(session, pending);
+      // Recover a crash before POST with the original ID and body.
+      const receipt = !pending.accepted && pending.submission ? await submitPending(session, pending, signal, onText) : undefined;
+      const result = await waitForInput(session, pending, signal, same ? onText : () => {},
+        { notify: same ? notify : undefined, buffered: !same || Boolean(automation), initialOutbox: receipt });
+      if (same) recovered = result;
+    }
+    if (session.pendingInput) throw new Error('The previous CoS message is still pending. Wait for it to settle or stop it in CoS before sending another.');
+  }
+  const marker = automation?.mode === 'goal' ? previousMarker ?? `COS_GOAL_DONE_${randomUUID()}` : null;
   const instructions = marker
     ? `Goal: ${automation.objective}\nWork toward this goal and verify the result. Only once the goal is met, start your final reply with ${marker} on a line by itself. If you need user input or are genuinely blocked, start with ${marker}_BLOCKED instead and explain why.`
     : automation ? `Loop task: ${automation.objective}\nTake the next useful step. If you need user input or are blocked, start your reply with COS_LOOP_BLOCKED on a line by itself.` : text;
   let next = instructions;
   do {
     signal.throwIfAborted();
-    let payload = toolContext ? `${toolContext}\n\n${next}` : next;
-    if (payload.length > 64_000) {
-      // T3's inline cross-provider handoff can exceed the CoS input API limit.
-      // Preserve it in a private local file instead of clipping history or dropping the task.
-      const file = await writePayload(session.id, next, 'txt');
-      payload = `${toolContext}\n\nThe complete T3 request and context handoff exceed the CoS direct message limit. Read the local text file ${file} in full (page through it if needed), then carry out the request. This file is the original prompt, not a replacement summary.`.trim();
-    }
-    const id = randomUUID();
-    // If an automatic compaction is in progress after the preceding completed
-    // turn, let it bind the successor conversation before submitting this one.
-    if (session.directId) {
-      const info = await waitForSessionReady(session.directId, signal);
-      await publishUsage(session, signal, notify, session.directId, { info });
-    }
-    signal.throwIfAborted();
-    const input = { id, sessionId: session.directId ?? id, promptHash: hash,
-      from: Math.max(0, (session.cursor ?? 0) - 32),
-      submission: { id, ...(session.directId ? { sessionId: session.directId } : {}), text: payload, ...selection }, accepted: false };
-    session.pendingInput = input;
-    await saveSession(session);
-    let receipt;
-    try {
-      receipt = await submitPending(session, input, signal, onText);
-    } catch (error) {
-      if (!isTransient(error) && !['id_conflict', 'not_delivered'].includes(error.code)) await finishInput(session, input, 0, false);
-      throw error;
-    }
-    const result = await waitForInput(session, input, signal, onText, { notify, buffered: Boolean(automation), initialOutbox: receipt });
+    const result = recovered ?? await sendDirectTurn(session, next,
+      { hash, marker, toolContext, signal, onText, notify, buffered: Boolean(automation) });
+    recovered = undefined;
     if (result.stopReason === 'cancelled') return 'cancelled';
     const tail = result.finalSegment ?? result.answer;
     const lines = tail.trimStart().split('\n');
@@ -1184,9 +1223,12 @@ async function handlePrompt({ params, signal, client }) {
           session.pendingInput.stopRequested = true;
           await saveSession(session);
         }
-        if (session.pendingInput.attempted || session.pendingInput.accepted) launchStopWatchdog(session);
+        const watchdog = session.pendingInput.attempted || session.pendingInput.accepted
+          ? await launchStopWatchdog(session) : false;
         const confirmed = await stopDirect(session, AbortSignal.timeout(STOP_SLICE_MS));
-        if (!confirmed && !processAbort.signal.aborted) await onText('Stop requested. CoS has not confirmed cancellation yet; the adapter will keep cancelling this input if it is delivered late. No new prompt will be sent until it settles.\n');
+        if (!confirmed && !processAbort.signal.aborted) await onText(watchdog
+          ? 'Stop requested. The recovery helper is tracking this input until CoS settles it.\n'
+          : 'Stop requested. CoS has not confirmed cancellation yet. The request is saved and will be retried while connected or on resume.\n');
         if (confirmed) await publishUsage(session, AbortSignal.timeout(1500), notify);
       }
       if (!turnSignal.aborted) throw error;
