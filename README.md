@@ -55,6 +55,8 @@ T3 Code <-- ACP JSON-RPC / stdio --> cos-acp <-- local control API / SSE --> CoS
 | Images | ACP input images and MCP image results become private local files for the CoS image-reading tool. |
 | Goal and Loop | `/goal <objective>` and `/loop <task>` use direct follow-up turns; T3 Stop interrupts the loop. |
 
+When sending Goal or Loop from another T3 agent, use `t3_thread_send` with `mode: "queue"` so the command starts its own turn. If a CoS agent calls that tool through this bridge, the relay supplies Queue for slash commands sent in Auto mode. For ordinary text, T3's generic ACP steering interrupts the active turn and restarts with the new direction. The bridge waits for the old CoS input to settle before it submits the replacement in the same chat.
+
 ### Context, compaction and handoff
 
 CoS estimates context locally. It is not an exact measurement of ChatGPT's backend window. The adapter reads the configured CoS `sessions.limitTokens` and `compaction.autoTokens` settings. If the API supplies an explicit context size it wins; an environment override otherwise takes precedence over the local configured limit. The fallback for a known model/effort is 533,333 tokens. The tested installation used 533,333 maximum and 400,000 auto-compaction threshold.

@@ -268,10 +268,25 @@ async function refreshSession(session) {
     session[key] = saved[key];
   }
 }
-async function withSessionLease(id, work) {
+async function acquireSessionForTurn(id, signal) {
+  const deadline = Date.now() + STOP_DRAIN_MS;
+  let waitingForStop = false;
+  for (;;) {
+    signal.throwIfAborted();
+    try { return await acquireSessionLease(STATE_DIR, id); }
+    catch (error) {
+      if (error.code !== 'session_busy' || Date.now() >= deadline) throw error;
+      waitingForStop ||= (await loadSession(id))?.pendingInput?.stopRequested === true;
+      if (!waitingForStop) throw error;
+      await sleep(150, signal);
+    }
+  }
+}
+
+async function withSessionLease(id, signal, work) {
   await sessions.get(id)?.idleCheck;
   let release;
-  try { release = await acquireSessionLease(STATE_DIR, id); }
+  try { release = await acquireSessionForTurn(id, signal); }
   catch (error) { if (error.code === 'session_busy') throw new RequestError(-32602, error.message); throw error; }
   try { return await work(); } finally { await release(); }
 }
@@ -985,15 +1000,16 @@ async function recoverStopOnly(id, inputId) {
   await logError(`Stop still unconfirmed for ACP session ${id}; durable intent retained for resume.`);
 }
 
-async function drainDirectStop(session, notify) {
-  // This is explicit user-authorized cancellation, not a disconnect-triggered
-  // Stop. Keep it alive through a clean ACP EOF for a bounded interval.
-  const deadline = Date.now() + STOP_DRAIN_MS;
-  while (session.pendingInput?.stopRequested && Date.now() < deadline) {
-    const signal = AbortSignal.timeout(Math.min(STOP_SLICE_MS, Math.max(1, deadline - Date.now())));
-    if (await stopDirect(session, signal)) break;
+async function settleDirectStop(session, signal) {
+  while (session.pendingInput?.stopRequested && !signal.aborted) {
+    if (await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]))) return;
     await sleep(250, signal);
   }
+}
+
+async function drainDirectStop(session, notify) {
+  // Explicit Stop remains valid through a clean ACP EOF.
+  await settleDirectStop(session, AbortSignal.timeout(STOP_DRAIN_MS));
   if (!processAbort.signal.aborted) await publishUsage(session, AbortSignal.timeout(1500), notify);
   if (session.pendingInput?.stopRequested) await logError(`Stop still pending for ACP session ${session.id}; will reconcile on idle/resume.`);
 }
@@ -1058,7 +1074,7 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
   let recovered, previousMarker;
   if (session.pendingInput) {
     const pending = session.pendingInput;
-    if (pending.stopRequested) await stopDirect(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_SLICE_MS)]));
+    if (pending.stopRequested) await settleDirectStop(session, AbortSignal.any([signal, AbortSignal.timeout(STOP_DRAIN_MS)]));
     else {
       const same = pending.promptHash === hash;
       if (same && automation?.mode === 'goal') previousMarker = await savedGoalMarker(session, pending);
@@ -1122,7 +1138,7 @@ export const app = agent({ name: 'cos-acp' })
     watchIdleUsage(session, client);
     return { sessionId, ...setup };
   })
-  .onRequest(methods.agent.session.resume, async ({ params, client, signal }) => withSessionLease(params.sessionId, async () => {
+  .onRequest(methods.agent.session.resume, async ({ params, client, signal }) => withSessionLease(params.sessionId, signal, async () => {
     // Never claim an old logical session was restored when its mapping is gone.
     if (!sessions.has(params.sessionId)) {
       const restored = await loadSession(params.sessionId);
@@ -1141,7 +1157,7 @@ export const app = agent({ name: 'cos-acp' })
     watchIdleUsage(session, client);
     return session.workerId || !session.catalog.length ? {} : setup;
   }))
-  .onRequest(methods.agent.session.setConfigOption, async ({ params, client, signal }) => withSessionLease(params.sessionId, async () => {
+  .onRequest(methods.agent.session.setConfigOption, async ({ params, client, signal }) => withSessionLease(params.sessionId, signal, async () => {
     const session = sessions.get(params.sessionId);
     if (session && !session.abort && !session.draining) await refreshSession(session);
     if (!session || session.abort || !sessionOptions(session).some(option => option.id === params.configId &&
@@ -1186,7 +1202,7 @@ async function handlePrompt({ params, signal, client }) {
     while (session.draining && !turnSignal.aborted) await sleep(100, turnSignal);
     await session.idleCheck;
     turnSignal.throwIfAborted();
-    release = await acquireSessionLease(STATE_DIR, session.id);
+    release = await acquireSessionForTurn(session.id, turnSignal);
     await refreshSession(session);
     const raw = await promptText(params.prompt, session);
     if (!raw) throw new Error('Empty prompt.');

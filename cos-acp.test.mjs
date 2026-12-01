@@ -161,8 +161,8 @@ function directAPI(replyText, { onInput, contextTokens } = {}) {
 
 // The actual CoS new-chat opening is not cancellable until browser delivery
 // succeeds. Before that, even the logical session's journal may return 404.
-function delayedOpeningAPI({ failedUnconfirmed = false } = {}) {
-  const api = directAPI(() => undefined);
+function delayedOpeningAPI({ failedUnconfirmed = false, followup } = {}) {
+  const api = directAPI(() => followup);
   let receipt, delivered = false;
   const posts = [], stops = [];
   return { posts, stops, stream: api.stream, deliver() {
@@ -174,6 +174,11 @@ function delayedOpeningAPI({ failedUnconfirmed = false } = {}) {
   }, serve(url, body) {
     if (url.pathname === '/v1/inputs' && body) {
       posts.push(body);
+      if (followup && posts.length > 1) {
+        assert.equal(body.sessionId, receipt.sessionId);
+        assert.deepEqual(stops, ['late-generation']);
+        return api.serve(url, body);
+      }
       assert.equal(posts.length, 1, 'cancel recovery must never submit another prompt');
       receipt = { ...body, sessionId: body.id, state: failedUnconfirmed ? 'failed' : 'queued', delivery: failedUnconfirmed ? 'unconfirmed' : 'pending' };
       return { status: 202, body: { input: receipt } };
@@ -241,6 +246,28 @@ test('persisted Stop is recovered on idle ACP resume without another prompt', { 
   assert.deepEqual(api.stops, ['late-generation']);
   assert.equal(api.posts.length, 1);
   assert.equal(b.chunks().length, 0, 'idle recovery must not generate a new T3 answer');
+});
+
+test('an interrupt-and-restart steer waits for the original CoS input to stop', { timeout: 12000 }, async t => {
+  const api = delayedOpeningAPI({ followup: 'Updated direction complete.' });
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-steer-resume-')), 'sessions');
+  const env = { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STOP_SLICE_MS: '500' };
+  const a = await harness(t, { serve: api.serve, stream: api.stream, stateDir, env });
+  const prompt = a.prompt('original direction');
+  await eventually(() => api.posts.length === 1);
+  a.cancel();
+  assert.equal((await prompt).result?.stopReason, 'cancelled');
+  const exited = a.exit(); a.kill(); await exited;
+
+  const b = await harness(t, { serve: api.serve, stream: api.stream, stateDir, env, resumeId: a.sessionId });
+  const steering = b.prompt('updated direction');
+  await new Promise(resolve => setTimeout(resolve, 900));
+  assert.equal(api.posts.length, 1);
+  api.deliver();
+  assert.equal((await steering).result?.stopReason, 'end_turn');
+  assert.deepEqual(api.stops, ['late-generation']);
+  assert.equal(api.posts.length, 2);
+  assert.equal(b.chunks().join(''), 'Updated direction complete.');
 });
 
 test('an unconfirmed failed browser send retains the exact pending input and recovers without replay', { timeout: 10000 }, async t => {
@@ -894,6 +921,7 @@ test('T3 ACP-native MCP transport negotiates, paginates, invokes and reports nat
     if (method === 'prompts/list') return { prompts: [{ name: 'test-prompt' }] };
     if (method === 'prompts/get') return { messages: [{ role: 'user', content: { type: 'text', text: 'Use the prompt' } }] };
     if (method === 'tools/call') {
+      if (params.name === 't3_thread_send') return { structuredContent: { mode: params.arguments.mode } };
       assert.deepEqual(params, { name: 'orchestrator_capabilities', arguments: { example: true } });
       return { content: [{ type: 'text', text: 'actual native result' }], isError: false, structuredContent: { ok: true } };
     }
@@ -903,14 +931,19 @@ test('T3 ACP-native MCP transport negotiates, paginates, invokes and reports nat
   const input = await ready;
   const [, script, socket] = input.text.match(/Discover: node '([^']+)' '([^']+)' list t3-code/);
   async function cli(action, ...args) {
+    const input = typeof args.at(-1) === 'object' ? args.pop() : { example: true };
     const p = spawn(process.execPath, [script, socket, action, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = ''; p.stdout.on('data', x => stdout += x); p.stderr.on('data', x => stderr += x);
-    p.stdin.end('{"example":true}'); const [code] = await once(p, 'close');
+    p.stdin.end(JSON.stringify(input)); const [code] = await once(p, 'close');
     assert.equal(code, 0, stderr); return JSON.parse(stdout);
   }
   assert.deepEqual((await cli('list', 't3-code')).map(x => x.name), ['other', 'orchestrator_capabilities']);
   assert.equal((await cli('schema', 't3-code', 'orchestrator_capabilities')).inputSchema.type, 'object');
   assert.deepEqual((await cli('call', 't3-code', 'orchestrator_capabilities')).structuredContent, { ok: true });
+  for (const [message, mode, expected] of [['/goal Finish', undefined, 'queue'], ['/loop Keep going', 'auto', 'queue'], ['/goal Finish', 'restart', 'restart'], ['ordinary steering', 'auto', 'auto']]) {
+    const result = await cli('call', 't3-code', 't3_thread_send', { threadId: 'thread-fixture', message, mode });
+    assert.equal(result.structuredContent.mode, expected);
+  }
   assert.equal((await cli('resources', 't3-code'))[0].uri, 'skill://test');
   assert.equal((await cli('read-resource', 't3-code', 'skill://test')).contents[0].text, '# Test skill');
   assert.equal((await cli('resource-templates', 't3-code'))[0].uriTemplate, 'skill://{name}');

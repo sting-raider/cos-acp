@@ -257,14 +257,19 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
           result = await getClient(req.server).request('prompts/get', { name: req.tool, arguments: req.args });
         else if (req.action === 'call' && typeof req.tool === 'string' && req.args && typeof req.args === 'object' && !Array.isArray(req.args)) {
           const transport = getClient(req.server);
+          // ACP Goal and Loop run as new prompts. T3's Auto send can steer an
+          // active turn, which cannot start these provider commands.
+          const args = req.server === 't3-code' && req.tool === 't3_thread_send' &&
+            (req.args.mode === undefined || req.args.mode === 'auto') && typeof req.args.message === 'string' &&
+            /^\s*\/(?:goal|loop)(?:\s|$)/.test(req.args.message) ? { ...req.args, mode: 'queue' } : req.args;
           const name = `mcp__${req.server}__${req.tool}`;
           const privateCall = /secret|credential|token|password|auth/i.test(req.tool);
           const pendingCall = { toolCallId: randomUUID(), name, title: `${req.server}: ${req.tool}`, privateCall };
           await ledger?.started(pendingCall);
           call = pendingCall;
-          await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: safeTelemetry(req.args) } : {}) });
+          await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: safeTelemetry(args) } : {}) });
           active.throwIfAborted();
-          const raw = await transport.request('tools/call', { name: req.tool, arguments: req.args });
+          const raw = await transport.request('tools/call', { name: req.tool, arguments: args });
           const status = raw?.isError ? 'failed' : 'completed';
           // Don't turn a successful remote mutation into a retryable tool
           // failure merely because its duplicate T3 telemetry failed.
