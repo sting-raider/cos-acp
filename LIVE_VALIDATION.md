@@ -11,6 +11,8 @@ The automated regression suite uses fake CoS control APIs and real ACP stdio. Th
 | CoS → Codex | Real `provider.switch` RPC; T3 recorded `full_thread_summary`. Codex returned the exact earlier CoS nonce. |
 | Codex → CoS | Real `provider.switch` RPC; T3 recorded `delta_since_target_last_seen` and retained the original ACP session and logical CoS session. ChatGPT returned both expected nonce lines. |
 | Fast reply without boundaries | The first return answer was journaled as final but without turn-start/end events, so the older process timed out. Added a conservative live-state fallback; reproduced recovery over actual ACP stdio against an isolated state copy, with no second submission. Reloaded only the smoke provider; the next T3 turn completed with both markers and the original context. |
+| Selected skill and read-only harness tools | A subsequent smoke turn read the complete selected 367-line skill; native `t3_thread_read` and `preview_status` appeared as completed T3 tool items. |
+| Real Stop | The visual smoke stalled upstream in CoS `native-busy` recovery before HTML rendering. Stopped only that isolated run through T3's normal interrupt path. Verified T3 interrupted, CoS `lastTurnOutcome=stopped`, no active turn, no pending input, and the original logical session mapping retained. HTML rendering itself remains unverified. |
 
 The temporary T3 clients used only orchestration read/operate scopes and were revoked after each switch. No credentials, session IDs, prompts, local journals, or user-specific configuration are included in this repository.
 
