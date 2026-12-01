@@ -7,6 +7,20 @@ export function eventKey(event) {
     : event.kind + ':' + event.seq;
 }
 
+// CoS can record a ChatGPT-only UI reference in the textual stream. T3 cannot
+// render that reference. Strip just the standalone control line, including an
+// incomplete tail during streaming; retain all ordinary user-visible text.
+export function messageText(event) {
+  const text = event?.message?.text ?? '';
+  return typeof text === 'string' ? text.replace(/^::chatgpt-content-reference\{[^\r\n]*(?:\r?\n|$)/gm, '') : '';
+}
+export function displayMessage(event) {
+  const text = messageText(event);
+  return event?.final && event.message?.truncated
+    ? text + '\n\n[CoS control API truncated this message; see the original CoS conversation for the complete text.]'
+    : text;
+}
+
 export class DirectJournal {
   events = new Map();
   add(events) {
@@ -45,12 +59,26 @@ export class DirectJournal {
     // A user event may be revised to carry its own message ID as a synthetic
     // turn ID. The actual turn_start is authoritative in that case.
     const turnId = start?.turnId ?? (user.turnId !== user.messageId ? user.turnId : undefined);
-    if (!turnId) return { user };
+    if (!turnId) {
+      // Very fast browser replies can be journaled without generation boundary
+      // events. Only consider unowned messages after this exact confirmed echo;
+      // the caller must independently establish that the browser is settled.
+      const orphanEvents = Number.isFinite(user.position) && !nextUser ? all.filter(e =>
+        e.kind === 'assistant_message' && (!e.turnId || e.turnId === user.messageId) &&
+        e.agent === user.agent && e.position > user.position &&
+        (!Number.isFinite(user.time) || !Number.isFinite(e.time) || e.time >= user.time))
+        .sort((a, b) => a.position - b.position) : [];
+      const last = orphanEvents.at(-1);
+      return { user, orphanEvents, orphanFinal: last?.final === true ? last : undefined };
+    }
     const events = all.filter(e => e.turnId === turnId)
       .sort((a,b) => (a.position ?? a.seq ?? 0) - (b.position ?? b.seq ?? 0));
     const end = events.find(e => e.kind === 'turn_end');
-    const finals = events.filter(e => e.kind === 'assistant_message' && e.final === true);
-    return { user, turnId, events, end, answer: finals.length ? finals.map(e => e.message?.text ?? '').join('\n\n') : undefined };
+    const messages = events.filter(e => e.kind === 'assistant_message');
+    const last = messages.at(-1);
+    // A partial final earlier in the same turn is not proof that the last
+    // assistant message has finished recording.
+    return { user, turnId, events, end, answer: last?.final === true ? messages.map(displayMessage).filter(Boolean).join('\n\n') : undefined };
   }
   // A CoS compaction may stop the active turn, write an internal handoff, then
   // continue it in a new browser conversation under the SAME logical session.
@@ -62,21 +90,25 @@ export class DirectJournal {
     const nextUser = after => all.find(e => e.kind === 'user_message' && position(e) > position(after));
     const marker = (e, kind) => !e?.inputId && typeof e?.message?.text === 'string'
       ? e.message.text.match(new RegExp('^\\s*\\[\\[CLF-' + kind + ':([^\\]\\r\\n]+)\\]\\]'))?.[1] : undefined;
-    let current = match, compacting = false, pending = false;
+    let current = match, compacting = false, pending = false, handoffTurn;
+    const segments = [], handoffs = [];
     const seen = new Set();
     while (current.end?.outcome === 'stopped') {
       const handoff = nextUser(current.user);
       const token = marker(handoff, 'HANDOFF');
       if (!token || seen.has(token)) break;
       seen.add(token);
+      handoffTurn = this.matchUser(handoff);
       const resume = nextUser(handoff);
       const recorded = all.find(e => e.kind === 'handoff' && e.reason === 'compact and resume' && position(e) > position(handoff) && (!resume || position(e) < position(resume)));
       if (resume && marker(resume, 'RESUME') !== token) break;
       if (!resume || !recorded) { compacting = pending = true; break; }
+      segments.push(current);
+      handoffs.push(recorded);
       current = this.matchUser(resume);
       compacting = true;
     }
-    return { ...current, compacting, pending, continued: current !== match };
+    return { ...current, compacting, pending, continued: current !== match, segments: [...segments, current], handoffs, handoffTurn: pending ? handoffTurn : undefined };
   }
 }
 

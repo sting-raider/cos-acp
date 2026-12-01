@@ -4,7 +4,7 @@ import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const LIMIT = 16 * 1024 * 1024;
 const protocolVersion = '2025-11-25';
@@ -34,7 +34,7 @@ function stdioClient(server, cwd, signal) {
     const waiter = waiters.get(msg.id);
     if (waiter && ('result' in msg || 'error' in msg)) {
       waiters.delete(msg.id);
-      if (msg.error) waiter.reject(new Error(msg.error.message ?? 'MCP request failed'));
+      if (msg.error) waiter.reject(Object.assign(new Error(msg.error.message ?? 'MCP request failed'), { code: msg.error.code }));
       else waiter.resolve(msg.result);
     } else if (msg.method && msg.id !== undefined) {
       // Never accept unsolicited sampling/elicitation or elevated tool operations.
@@ -95,7 +95,7 @@ function httpClient(server, signal) {
       msg = JSON.parse(raw);
     }
     if (!msg || msg.id !== id) throw new Error('Missing MCP response');
-    if (msg.error) throw new Error(msg.error.message ?? 'MCP request failed');
+    if (msg.error) throw Object.assign(new Error(msg.error.message ?? 'MCP request failed'), { code: msg.error.code });
     return msg.result;
   }
   const ready = send('initialize', { protocolVersion, capabilities: {}, clientInfo }).then(async info => {
@@ -111,13 +111,53 @@ function httpClient(server, signal) {
   } };
 }
 
+// T3's installed ACP draft uses mcp/connect + connectionId; SDK 2.6 uses
+// serverId/requestId carriers. Negotiate once, before any tool invocation.
+// Only fall back on a method-not-found response, never on a failed tool call.
+export function acpClient(server, client, caller, signal) {
+  let connectionId, modern = false, closed = false;
+  const options = { cancellationSignal: signal, stopWaitingOnCancel: true };
+  const ready = (async () => {
+    try {
+      const connection = await client.request('mcp/connect', { serverId: server.serverId }, options);
+      if (typeof connection?.connectionId !== 'string') throw new Error('Invalid ACP MCP connection response');
+      connectionId = connection.connectionId;
+    } catch (error) {
+      if (error.code !== -32601 || !caller) throw error;
+      modern = true;
+      return;
+    }
+    await client.request('mcp/message', { connectionId, method: 'initialize', params: { protocolVersion, capabilities: {}, clientInfo } }, options);
+    await client.notify('mcp/message', { connectionId, method: 'notifications/initialized' });
+  })();
+  return {
+    async request(method, params) {
+      await ready;
+      signal.throwIfAborted();
+      if (modern) {
+        const outcome = await caller.request(client, server.serverId, method, params, { signal });
+        if ('error' in outcome) throw Object.assign(new Error(outcome.error.message), { code: outcome.error.code });
+        return outcome.result;
+      }
+      return client.request('mcp/message', { connectionId, method, params }, options);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      ready.catch(() => {}).then(() => {
+        if (connectionId) return client.request('mcp/disconnect', { connectionId }, { cancellationSignal: AbortSignal.timeout(2000), stopWaitingOnCancel: true }).catch(() => {});
+      });
+    }
+  };
+}
+
 // Only ACP-declared servers are accessible. Their command, credentials and
 // headers stay in this process; the browser receives a local socket address,
 // not the T3 authorization header. The relay is live only during a T3 prompt.
-export async function createToolRelay(id, servers, cwd, signal, artifactDir) {
+export async function createToolRelay(id, servers, cwd, signal, artifactDir, { client, caller, notify } = {}) {
   if (!/^[a-z0-9-]{8,64}$/i.test(id)) throw new Error('Invalid relay session ID');
   const supported = new Map((servers ?? []).filter(s => typeof s?.name === 'string' &&
-    (typeof s.command === 'string' || s.type === 'http' && typeof s.url === 'string')).map(s => [s.name, s]));
+    (typeof s.command === 'string' || s.type === 'http' && typeof s.url === 'string' || s.type === 'acp' && typeof s.serverId === 'string' && client)).map(s => [s.name, s]));
   if (!supported.size) return null;
   const controller = new AbortController(), clients = new Map(), sockets = new Set();
   const address = pipeFor(id);
@@ -141,22 +181,23 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir) {
     if (!supported.has(name)) throw new Error('Server not declared for this session');
     if (!clients.has(name)) {
       const server = supported.get(name);
-      clients.set(name, server.type === 'http' ? httpClient(server, active) : stdioClient(server, cwd, active));
+      clients.set(name, server.type === 'acp' ? acpClient(server, client, caller, active) : server.type === 'http' ? httpClient(server, active) : stdioClient(server, cwd, active));
     }
     return clients.get(name);
   }
-  async function list(name) {
-    const client = getClient(name), tools = [];
+  async function list(name, method = 'tools/list', key = 'tools') {
+    const client = getClient(name), items = [];
     let cursor;
     const seen = new Set();
     do {
-      const page = await client.request('tools/list', cursor ? { cursor } : {});
-      tools.push(...(page?.tools ?? []));
+      const page = await client.request(method, cursor ? { cursor } : {});
+      items.push(...(page?.[key] ?? []));
       cursor = page?.nextCursor;
-      if (seen.has(cursor)) break;
+      if (cursor && seen.has(cursor)) throw new Error('MCP server returned a repeated pagination cursor');
       seen.add(cursor);
-    } while (cursor && tools.length < 2000);
-    return tools;
+    } while (cursor && items.length < 2000);
+    if (cursor) throw new Error('MCP discovery exceeds 2000 items; narrow the declared server catalog');
+    return items;
   }
   const server = net.createServer(socket => {
     sockets.add(socket);
@@ -171,19 +212,39 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir) {
       const end = pending.indexOf('\n');
       if (end < 0) return;
       handled = true;
+      let call;
       try {
         const req = JSON.parse(pending.slice(0, end));
         let result;
         if (req.action === 'servers') result = [...supported.keys()];
         else if (req.action === 'list') result = (await list(req.server)).map(({ name, description }) => ({ name, description }));
         else if (req.action === 'schema') result = (await list(req.server)).find(tool => tool.name === req.tool) ?? null;
+        else if (req.action === 'resources') result = await list(req.server, 'resources/list', 'resources');
+        else if (req.action === 'resource-templates') result = await list(req.server, 'resources/templates/list', 'resourceTemplates');
+        else if (req.action === 'read-resource' && typeof req.tool === 'string') result = await getClient(req.server).request('resources/read', { uri: req.tool });
+        else if (req.action === 'prompts') result = await list(req.server, 'prompts/list', 'prompts');
+        else if (req.action === 'get-prompt' && typeof req.tool === 'string' && req.args && typeof req.args === 'object' && !Array.isArray(req.args))
+          result = await getClient(req.server).request('prompts/get', { name: req.tool, arguments: req.args });
         else if (req.action === 'call' && typeof req.tool === 'string' && req.args && typeof req.args === 'object' && !Array.isArray(req.args)) {
-          result = await materializeImages(await getClient(req.server).request('tools/call', { name: req.tool, arguments: req.args }));
+          const transport = getClient(req.server);
+          const name = `mcp__${req.server}__${req.tool}`;
+          const privateCall = /secret|credential|token|password|auth/i.test(req.tool);
+          call = { toolCallId: randomUUID(), name, title: `${req.server}: ${req.tool}`, privateCall };
+          await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: req.args } : {}) });
+          const raw = await transport.request('tools/call', { name: req.tool, arguments: req.args });
+          result = await materializeImages(raw);
+          const output = JSON.stringify(raw);
+          await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: raw?.isError ? 'failed' : 'completed',
+            ...(!privateCall && output && output.length <= LIMIT ? { rawOutput: raw } : {}) });
+          call = undefined;
         } else throw new Error('Invalid relay request');
         const out = JSON.stringify({ result });
         if (out.length > LIMIT) throw new Error('MCP result exceeds relay limit');
         socket.end(out + '\n');
-      } catch (error) { socket.end(JSON.stringify({ error: String(error.message ?? 'MCP request failed').slice(0, 2000) }) + '\n'); }
+      } catch (error) {
+        if (call) await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'failed' }).catch(() => {});
+        socket.end(JSON.stringify({ error: String(error.message ?? 'MCP request failed').slice(0, 2000), ...(Number.isInteger(error.code) ? { code: error.code } : {}) }) + '\n');
+      }
     });
   });
   let closed = false;

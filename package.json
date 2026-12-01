@@ -1,17 +1,19 @@
 {
   "name": "cos-acp",
-  "version": "0.2.0",
-  "description": "Use Chat On Steroids as a direct ACP provider in T3 Code",
-  "private": true,
+  "version": "1.1.0",
+  "description": "Chat On Steroids local ACP provider for T3 Code",
+  "main": "cos-acp.mjs",
   "scripts": {
     "test": "node --test cos-acp.test.mjs"
   },
+  "keywords": [],
+  "author": "",
   "license": "MIT",
-  "engines": {
-    "node": ">=22"
-  },
   "type": "module",
   "dependencies": {
     "@agentclientprotocol/sdk": "2.6.0"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
