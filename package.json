@@ -1,10 +1,10 @@
 {
   "name": "cos-acp",
-  "version": "0.1.0",
-  "description": "Use Chat On Steroids workers from T3 Code over ACP",
+  "version": "0.2.0",
+  "description": "Use Chat On Steroids as a direct ACP provider in T3 Code",
   "private": true,
   "scripts": {
-    "test": "node --test"
+    "test": "node --test cos-acp.test.mjs"
   },
   "license": "MIT",
   "engines": {
