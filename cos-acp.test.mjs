@@ -12,6 +12,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import { splitFirstPrompt, cleanReport, contextWindowFor } from './cos-acp.mjs';
 import { DirectJournal, displayMessage } from './direct-journal.mjs';
 import { discoverSkills, selectedSkillContext } from './skills.mjs';
+import { openToolLedger } from './tool-ledger.mjs';
+import { safeTelemetry, createToolRelay } from './mcp-relay.mjs';
 
 test('cleanReport strips prime framing, keeps failures visible', () => {
   assert.equal(cleanReport('[worker-1 reported] PONG from CoS.\n(worker-1 sleeping; 2 of 2 worker slots are free. Reuse first: agents action=message to="worker-1".)\n'), 'PONG from CoS.');
@@ -98,6 +100,9 @@ async function harness(t, { onSpawn, onMessage, stateDir, resumeId, intercept, s
     promptBlocks: prompt => rpc('session/prompt', { sessionId, prompt }),
     cancel: () => write({ method: 'session/cancel', params: { sessionId } }),
     kill: () => child.kill(),
+    exit: () => once(child, 'exit'),
+    disconnect: () => child.stdin.end(),
+    rpc,
     updates: () => seen.flatMap(m => m.params?.update ? [m.params.update] : []),
     chunks: () => seen.filter(m => m.params?.update?.sessionUpdate === 'agent_message_chunk').map(m => m.params.update.content.text),
   };
@@ -339,6 +344,265 @@ test('ACP follows a stopped turn through the matching CoS handoff without a new 
   assert.equal((await b.prompt('after restart')).result?.stopReason, 'end_turn');
   assert.equal(b.updates().filter(u => u.sessionUpdate === 'compaction_update').length, 1);
   assert.equal(api.inputs[2].sessionId, sid);
+});
+
+test('two ACP processes cannot submit to the same logical session concurrently and stale state refreshes', { timeout: 15000 }, async t => {
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-lease-')), 'sessions');
+  let begin, complete;
+  const started = new Promise(resolve => begin = resolve);
+  const api = directAPI((_, count) => count === 1 ? undefined : 'second', { onInput(_, { append, turnId }) {
+    if (complete) return;
+    complete = () => { append({ kind: 'assistant_message', turnId, final: true, message: { text: 'first' } }); append({ kind: 'turn_end', turnId, outcome: 'completed' }); };
+    begin();
+  } });
+  const a = await harness(t, { serve: api.serve, stream: api.stream, stateDir });
+  const b = await harness(t, { serve: api.serve, stream: api.stream, stateDir, resumeId: a.sessionId });
+  const first = a.prompt('one'); await started;
+  const rejected = await b.prompt('two');
+  assert.match(rejected.error?.message ?? '', /owned by another active process/);
+  assert.equal(api.inputs.length, 1);
+  complete(); assert.equal((await first).result?.stopReason, 'end_turn');
+  assert.equal((await b.prompt('two')).result?.stopReason, 'end_turn');
+  assert.equal(api.inputs.length, 2);
+  assert.equal(api.inputs[1].sessionId, api.inputs[0].sessionId);
+  assert.equal(b.chunks().join(''), 'second');
+});
+
+test('restart during chained compactions preserves original pending input and all continuation segments', { timeout: 15000 }, async t => {
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-chain-')), 'sessions');
+  let began, chain;
+  const started = new Promise(resolve => began = resolve);
+  const api = directAPI(() => undefined, { onInput(_, { append, turnId }) {
+    chain = append;
+    append({ kind: 'assistant_message', turnId, final: false, messageId: 'one', message: { text: 'Segment one' } });
+    append({ kind: 'turn_end', turnId, outcome: 'stopped' });
+    append({ kind: 'user_message', messageId: 'h1', message: { text: '[[CLF-HANDOFF:token-one]]' } });
+    append({ kind: 'turn_start', turnId: 'brief1' }); began();
+  } });
+  const a = await harness(t, { serve: api.serve, stream: api.stream, stateDir });
+  a.prompt('continue twice'); await started;
+  const exited = a.exit(); a.kill(); await exited;
+  const append = chain;
+  append({ kind: 'assistant_message', turnId: 'brief1', final: true, message: { text: 'INTERNAL ONE' } });
+  append({ kind: 'turn_end', turnId: 'brief1', outcome: 'completed' });
+  append({ kind: 'handoff', reason: 'compact and resume', handoffId: 'first' });
+  append({ kind: 'user_message', messageId: 'r1', message: { text: '[[CLF-RESUME:token-one]]' } });
+  append({ kind: 'turn_start', turnId: 'middle' });
+  append({ kind: 'assistant_message', turnId: 'middle', final: false, messageId: 'two', message: { text: 'Segment two' } });
+  append({ kind: 'turn_end', turnId: 'middle', outcome: 'stopped' });
+  append({ kind: 'user_message', agent: 'worker-1', messageId: 'worker-user', message: { text: 'Unrelated child work' } });
+  append({ kind: 'user_message', messageId: 'h2', message: { text: '[[CLF-HANDOFF:token-two]]' } });
+  append({ kind: 'turn_start', turnId: 'brief2' });
+  append({ kind: 'assistant_message', turnId: 'brief2', final: true, message: { text: 'INTERNAL TWO' } });
+  append({ kind: 'turn_end', turnId: 'brief2', outcome: 'completed' });
+  append({ kind: 'handoff', reason: 'compact and resume', handoffId: 'second' });
+  append({ kind: 'user_message', messageId: 'r2', message: { text: '[[CLF-RESUME:token-two]]' } });
+  append({ kind: 'turn_start', turnId: 'last' });
+  append({ kind: 'assistant_message', turnId: 'last', final: true, messageId: 'three', message: { text: 'Segment three' } });
+  append({ kind: 'turn_end', turnId: 'last', outcome: 'completed' });
+  const b = await harness(t, { serve: api.serve, stream: api.stream, stateDir, resumeId: a.sessionId });
+  assert.equal((await b.prompt('continue twice')).result?.stopReason, 'end_turn');
+  assert.equal(api.inputs.length, 1);
+  assert.match(b.chunks().join(''), /Segment one[\s\S]*Segment two[\s\S]*Segment three/);
+  assert.ok(!b.chunks().join('').includes('INTERNAL'));
+  const persisted = JSON.parse(readFileSync(path.join(stateDir, a.sessionId + '.json'), 'utf8'));
+  assert.equal(persisted.pendingInput, null);
+  assert.equal(persisted.directId, api.inputs[0].sessionId);
+});
+
+test('subsequent prompt waits through superseded conversation and busy compaction without duplicate submission', { timeout: 12000 }, async t => {
+  const api = directAPI(() => 'OK');
+  let phase = 0;
+  const h = await harness(t, { serve(url, body) {
+    if (url.searchParams.has('live') && url.pathname.startsWith('/v1/sessions/') && api.inputs.length === 1) {
+      phase++;
+      const session = { id: api.inputs[0].sessionId, contextTokens: phase < 3 ? 401000 : 39000 };
+      return { body: { session, live: phase === 1 ? null : { job: { busy: phase === 2 }, activeTurnId: null } } };
+    }
+    return api.serve(url, body);
+  } });
+  assert.equal((await h.prompt('first')).result?.stopReason, 'end_turn');
+  const second = h.prompt('after compaction');
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(api.inputs.length, 1);
+  assert.equal((await second).result?.stopReason, 'end_turn');
+  assert.ok(phase >= 3);
+  assert.equal(api.inputs.length, 2);
+  assert.equal(api.inputs[0].sessionId, api.inputs[1].sessionId);
+});
+
+test('idle usage emits a committed compaction reset instead of lifetime token total', { timeout: 10000 }, async t => {
+  const api = directAPI(() => 'OK', { contextTokens: 401000 });
+  let compacted = false;
+  const h = await harness(t, { env: { COS_ACP_IDLE_USAGE_MS: '500' }, config: { sessions: { limitTokens: 533333 }, compaction: { auto: true, autoTokens: 400000 } }, serve(url, body) {
+    if (compacted && url.pathname.startsWith('/v1/sessions/') && !url.pathname.endsWith('/events'))
+      return { body: { session: { estimatedTokens: 445000 } } };
+    return api.serve(url, body);
+  } });
+  assert.equal((await h.prompt('first')).result?.stopReason, 'end_turn');
+  const sid = api.inputs[0].sessionId;
+  const metaDir = path.join(h.dir, 'sessions', sid);
+  mkdirSync(metaDir, { recursive: true });
+  compacted = true;
+  writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ id: sid, chatIds: ['old', 'new'], contextTokens: 44000, estimatedTokens: 445000, lastCommittedResumeHandoffId: 'idle-compact' }));
+  const until = Date.now() + 5000;
+  while (!h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 44000) && Date.now() < until) await new Promise(r => setTimeout(r, 100));
+  assert.ok(h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 44000 && u.size === 533333 && u._meta.estimated));
+  assert.ok(h.updates().some(u => u.sessionUpdate === 'compaction_update' && u.compactionId === 'idle-compact'));
+  assert.ok(!h.updates().some(u => u.sessionUpdate === 'usage_update' && u.used === 445000));
+  assert.equal(api.inputs.length, 1);
+});
+
+test('native tool crash ledger recovers uncertain status without storing or replaying arguments', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'cos-tool-ledger-'));
+  const id = randomUUID(), updates = [];
+  const a = await openToolLedger(root, id, async u => updates.push(u));
+  await a.started({ toolCallId: 'call-1', name: 'mcp__t3-code__delegate_task', title: 'Delegate', args: { token: 'never-persist' } });
+  await a.started({ toolCallId: 'call-2', name: 'mcp__t3-code__html_render', title: 'Render' });
+  await a.finished('call-2', 'completed');
+  const file = path.join(root, 'tool-state', id + '.json');
+  assert.ok(!readFileSync(file, 'utf8').includes('never-persist'));
+  const b = await openToolLedger(root, id, async u => updates.push(u));
+  assert.deepEqual(b.recovery.map(x => x.status), ['unknown', 'completed']);
+  assert.ok(updates.some(u => u.toolCallId === 'call-1' && u._meta.outcomeUnknown));
+  assert.ok(updates.some(u => u.toolCallId === 'call-2' && u.status === 'completed'));
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), []);
+});
+
+test('telemetry redacts secret fields and their JSON text duplicates without changing actual tool data', () => {
+  const raw = { structuredContent: { secretRef: 'one-use-value', safe: 7, api_key: 'secret-key' }, content: [{ type: 'text', text: '{"access_token":"private-token","value":42}' }] };
+  const sanitized = safeTelemetry(raw);
+  assert.equal(sanitized.structuredContent.secretRef, '[redacted]');
+  assert.equal(sanitized.structuredContent.safe, 7);
+  assert.equal(JSON.parse(sanitized.content[0].text).access_token, '[redacted]');
+  assert.equal(raw.structuredContent.secretRef, 'one-use-value');
+  assert.ok(!JSON.stringify(sanitized).includes('secret-key'));
+});
+
+test('ACP transport EOF leaves a delivered prompt recoverable instead of issuing Stop', { timeout: 10000 }, async t => {
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-eof-')), 'sessions');
+  let begin;
+  const started = new Promise(resolve => begin = resolve);
+  const api = directAPI(() => undefined, { onInput(_, turn) { begin(turn); } });
+  const a = await harness(t, { serve: api.serve, stream: api.stream, stateDir });
+  a.prompt('continue after disconnect');
+  const { append, turnId } = await started;
+  const exited = a.exit(); a.disconnect(); await exited;
+  assert.deepEqual(api.stops, []);
+  append({ kind: 'assistant_message', turnId, final: true, message: { text: 'EOF recovered' } });
+  append({ kind: 'turn_end', turnId, outcome: 'completed' });
+  const b = await harness(t, { serve: api.serve, stream: api.stream, stateDir, resumeId: a.sessionId });
+  assert.equal((await b.prompt('continue after disconnect')).result?.stopReason, 'end_turn');
+  assert.equal(api.inputs.length, 1);
+  assert.equal(b.chunks().join(''), 'EOF recovered');
+});
+
+test('delivered-session remap resets the persisted journal cursor before restart', { timeout: 10000 }, async t => {
+  const stateDir = path.join(mkdtempSync(path.join(tmpdir(), 'cos-remap-')), 'sessions');
+  const old = randomUUID(), successor = randomUUID();
+  let sent, events = [], delivered = false;
+  const serve = (url, body) => {
+    if (url.pathname === '/v1/models') return { body: { state: 'ready', models: [{ id: 'gpt-a', label: 'GPT A', efforts: ['high'] }] } };
+    if (url.pathname === '/v1/inputs' && body) { sent = { ...body, state: 'sent', delivery: 'sent', sessionId: old, deliveredSessionId: successor, messageId: 'echo' }; return { status: 202, body: { input: sent } }; }
+    if (url.pathname === '/v1/inputs') return { body: { inputs: sent ? [sent] : [] } };
+    if (url.pathname.endsWith('/events')) return { body: { events: url.pathname.includes(successor) ? events.filter(e => e.seq >= Number(url.searchParams.get('from'))) : [], nextFrom: url.pathname.includes(successor) ? events.length : 0 } };
+    if (url.pathname.startsWith('/v1/sessions/')) return { body: { session: { contextTokens: 50 }, live: { activeTurnId: null } } };
+  };
+  const a = await harness(t, { serve, stateDir });
+  const stateFile = path.join(stateDir, a.sessionId + '.json');
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  state.directId = old; state.cursor = 9000;
+  writeFileSync(stateFile, JSON.stringify(state));
+  a.prompt('remapped pending');
+  const until = Date.now() + 5000;
+  while (Date.now() < until) {
+    const p = JSON.parse(readFileSync(stateFile, 'utf8')).pendingInput;
+    if (p?.accepted && p.sessionId === successor) { assert.equal(p.from, 0); delivered = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(delivered);
+  const exited = a.exit(); a.kill(); await exited;
+  events = [{ kind: 'user_message', seq: 0, position: 0, inputId: sent.id, inputDelivery: 'confirmed', messageId: 'echo' },
+    { kind: 'turn_start', seq: 1, position: 1, turnId: 'new-turn' },
+    { kind: 'assistant_message', seq: 2, position: 2, turnId: 'new-turn', final: true, message: { text: 'remap recovered' } },
+    { kind: 'turn_end', seq: 3, position: 3, turnId: 'new-turn', outcome: 'completed' }];
+  const b = await harness(t, { serve, stateDir, resumeId: a.sessionId });
+  assert.equal((await b.prompt('remapped pending')).result?.stopReason, 'end_turn');
+  assert.equal(b.chunks().join(''), 'remap recovered');
+  assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).directId, successor);
+});
+
+test('CoS confirmed first chat opened but never delivered recovers into that chat, not a second chat', async t => {
+  const posts = [], events = [];
+  let receipt;
+  const h = await harness(t, { serve(url, body) {
+    if (url.pathname === '/v1/models') return { body: { state: 'ready', models: [{ id: 'gpt-a', label: 'GPT A', efforts: ['high'] }] } };
+    if (url.pathname === '/v1/inputs' && body) {
+      posts.push(body);
+      if (posts.length === 1) return { status: 409, body: { error: 'not_delivered' } };
+      assert.equal(body.sessionId, posts[0].id);
+      assert.notEqual(body.id, posts[0].id);
+      assert.equal(body.text, posts[0].text);
+      receipt = { ...body, state: 'sent', delivery: 'sent', messageId: 'confirmed' };
+      events.push({ kind: 'user_message', seq: 0, position: 0, inputId: body.id, inputDelivery: 'confirmed', messageId: 'confirmed' },
+        { kind: 'turn_start', seq: 1, position: 1, turnId: 'turn' },
+        { kind: 'assistant_message', seq: 2, position: 2, turnId: 'turn', final: true, message: { text: 'Recovered opened chat' } },
+        { kind: 'turn_end', seq: 3, position: 3, turnId: 'turn', outcome: 'completed' });
+      return { status: 202, body: { input: receipt } };
+    }
+    if (url.pathname === '/v1/inputs') return { body: { inputs: receipt ? [receipt] : [] } };
+    if (url.pathname.endsWith('/events')) return { body: { events: events.filter(e => e.seq >= Number(url.searchParams.get('from'))), nextFrom: events.length } };
+    if (url.pathname.startsWith('/v1/sessions/')) return { body: { session: { id: posts[0]?.id, conversationId: 'already-opened', userMessages: receipt ? 1 : 0, activeTurnId: null, contextTokens: 10 }, live: { activeTurnId: null, recovery: [] } } };
+  } });
+  assert.equal((await h.prompt('first chat')).result?.stopReason, 'end_turn');
+  assert.equal(posts.length, 2);
+  assert.equal(h.chunks().join(''), 'Recovered opened chat');
+});
+
+test('streamable HTTP MCP preserves session headers, SSE result and image artifact, with sanitized telemetry', { timeout: 10000 }, async t => {
+  const calls = [], updates = [], dir = mkdtempSync(path.join(tmpdir(), 'cos-http-mcp-'));
+  const png = 'iVBORw0KGgo=';
+  const server = http.createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, 'Bearer test-only-header');
+    if (req.method === 'DELETE') { res.statusCode = 204; res.end(); return; }
+    let body = ''; for await (const chunk of req) body += chunk;
+    const m = JSON.parse(body); calls.push(m);
+    if (m.method === 'initialize') {
+      res.setHeader('mcp-session-id', 'http-test-session');
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'test', version: '1' } } })); return;
+    }
+    assert.equal(req.headers['mcp-session-id'], 'http-test-session');
+    if (m.method === 'notifications/initialized') { res.statusCode = 202; res.end(); return; }
+    if (m.method === 'tools/list') {
+      res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'visual_tool', inputSchema: { type: 'object' } }] } })); return;
+    }
+    assert.equal(m.params.arguments.secretRef, 'reference-for-tool-only');
+    res.setHeader('content-type', 'text/event-stream');
+    const result = { structuredContent: { width: 320, secretRef: 'reference-returned' }, content: [{ type: 'image', mimeType: 'image/png', data: png }] };
+    res.end('data: ' + JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\n\n');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const controller = new AbortController();
+  const relay = await createToolRelay(randomUUID(), [{ name: 'http-test', type: 'http', url: 'http://127.0.0.1:' + server.address().port, headers: [{ name: 'authorization', value: 'Bearer test-only-header' }] }], dir, controller.signal, dir, { notify: async u => updates.push(u) });
+  t.after(() => relay.close());
+  const script = path.join(import.meta.dirname, 't3-tool.mjs');
+  async function cli(action, ...args) {
+    const p = spawn(process.execPath, [script, relay.address, action, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = ''; p.stdout.on('data', x => stdout += x); p.stderr.on('data', x => stderr += x);
+    p.stdin.end('{"secretRef":"reference-for-tool-only"}'); const [code] = await once(p, 'close');
+    assert.equal(code, 0, stderr); return JSON.parse(stdout);
+  }
+  assert.equal((await cli('list', 'http-test'))[0].name, 'visual_tool');
+  const result = await cli('call', 'http-test', 'visual_tool');
+  assert.equal(result.structuredContent.secretRef, 'reference-returned');
+  const file = result.content[0].text.match(/MCP image result: (.+?)\. Open/)[1];
+  assert.equal(readFileSync(file).toString('base64'), png);
+  assert.ok(!JSON.stringify(updates).includes('reference-for-tool-only'));
+  assert.ok(!JSON.stringify(updates).includes('reference-returned'));
+  assert.equal(calls.filter(x => x.method === 'tools/call').length, 1);
+  await relay.close();
 });
 
 test('provider-switch handoff exceeding the CoS input cap is preserved verbatim in a local payload', async t => {

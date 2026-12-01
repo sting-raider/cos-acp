@@ -34,16 +34,16 @@ export class DirectJournal {
     const all = [...this.events.values()];
     const user = all.find(e => e.kind === 'user_message' &&
       ((e.inputId === input.id && e.inputDelivery === 'confirmed') ||
-        (outbox?.messageId && e.messageId === outbox.messageId)));
+        (outbox?.messageId && e.messageId === outbox.messageId && (!e.inputId || e.inputId === input.id))));
     if (!user) return {};
     return this.matchUser(user);
   }
   matchUser(user) {
     const all = [...this.events.values()];
-    const starts = all.filter(e => e.kind === 'turn_start');
+    const starts = all.filter(e => e.kind === 'turn_start' && e.agent === user.agent);
     // Position is authoritative when available, including when the start was recorded
     // before its user echo. Do not attach an unrelated later user message's turn.
-    const nextUser = all.filter(e => e.kind === 'user_message' && e.position > user.position)
+    const nextUser = all.filter(e => e.kind === 'user_message' && e.agent === user.agent && e.position > user.position)
       .sort((a,b) => a.position - b.position)[0];
     let start = starts.find(e => e.turnId === user.turnId);
     if (!start && Number.isFinite(user.position)) {
@@ -51,7 +51,7 @@ export class DirectJournal {
         (!nextUser || e.position < nextUser.position)).sort((a,b) => a.position - b.position)[0];
     }
     if (!start && !Number.isFinite(user.position)) {
-      const next = all.filter(e => e.kind === 'user_message' && e.time > user.time)
+      const next = all.filter(e => e.kind === 'user_message' && e.agent === user.agent && e.time > user.time)
         .sort((a,b) => a.time-b.time)[0];
       start = starts.filter(e => e.time >= user.time && (!next || e.time < next.time))
         .sort((a,b) => a.time-b.time)[0];
@@ -71,7 +71,7 @@ export class DirectJournal {
       const last = orphanEvents.at(-1);
       return { user, orphanEvents, orphanFinal: last?.final === true ? last : undefined };
     }
-    const events = all.filter(e => e.turnId === turnId)
+    const events = all.filter(e => e.turnId === turnId && e.agent === user.agent)
       .sort((a,b) => (a.position ?? a.seq ?? 0) - (b.position ?? b.seq ?? 0));
     const end = events.find(e => e.kind === 'turn_end');
     const messages = events.filter(e => e.kind === 'assistant_message');
@@ -87,7 +87,7 @@ export class DirectJournal {
   continuation(match) {
     const position = e => e.position ?? e.seq ?? 0;
     const all = [...this.events.values()].sort((a,b) => position(a)-position(b));
-    const nextUser = after => all.find(e => e.kind === 'user_message' && position(e) > position(after));
+    const nextUser = after => all.find(e => e.kind === 'user_message' && e.agent === after.agent && position(e) > position(after));
     const marker = (e, kind) => !e?.inputId && typeof e?.message?.text === 'string'
       ? e.message.text.match(new RegExp('^\\s*\\[\\[CLF-' + kind + ':([^\\]\\r\\n]+)\\]\\]'))?.[1] : undefined;
     let current = match, compacting = false, pending = false, handoffTurn;
@@ -100,7 +100,7 @@ export class DirectJournal {
       seen.add(token);
       handoffTurn = this.matchUser(handoff);
       const resume = nextUser(handoff);
-      const recorded = all.find(e => e.kind === 'handoff' && e.reason === 'compact and resume' && position(e) > position(handoff) && (!resume || position(e) < position(resume)));
+      const recorded = all.find(e => e.kind === 'handoff' && e.agent === handoff.agent && e.reason === 'compact and resume' && position(e) > position(handoff) && (!resume || position(e) < position(resume)));
       if (resume && marker(resume, 'RESUME') !== token) break;
       if (!resume || !recorded) { compacting = pending = true; break; }
       segments.push(current);

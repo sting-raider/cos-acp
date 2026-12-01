@@ -11,6 +11,8 @@ import { DirectJournal, consumeJournalStream, displayMessage } from './direct-jo
 import { createToolRelay } from './mcp-relay.mjs';
 import { fileURLToPath } from 'node:url';
 import { discoverSkills, selectedSkillContext } from './skills.mjs';
+import { acquireSessionLease } from './session-lease.mjs';
+import { openToolLedger } from './tool-ledger.mjs';
 
 const MAX_TASK = 4000; // CoS caps worker task, context and message text at 4000 chars each
 // Stock CoS allows 600 reads/min and 30 actions/min (patch-cos-app.mjs raises both); each turn polls 2 reads per tick.
@@ -25,7 +27,9 @@ const DIRECT_PICKUP_MS = 120_000;
 const REPLY_SETTLE_MS = 15_000;
 const DIRECT_POLL_MS = Number(process.env.COS_ACP_DIRECT_POLL_MS) || 750;
 const DIRECT_RECONCILE_MS = 4000;
+const IDLE_USAGE_MS = Math.max(500, Number(process.env.COS_ACP_IDLE_USAGE_MS) || 15000);
 const DEFAULT_MODEL = 'default';
+const VERSION = JSON.parse(fsSync.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const TIMING = process.env.COS_ACP_TIMING === '1';
 const timing = (stage, input, fields = {}) => {
   if (TIMING) console.error('cos-acp timing', JSON.stringify({ stage, input: input.id.slice(0, 8), ...fields }));
@@ -247,6 +251,22 @@ async function loadSession(id) {
   }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
+// An idle ACP process can retain an older copy after another process has
+// finished a turn. Read durable fields again while holding the session lease.
+async function refreshSession(session) {
+  const saved = await loadSession(session.id);
+  if (!saved) throw new Error('ACP session mapping disappeared; refusing to start a replacement chat.');
+  for (const key of ['ownerId', 'runId', 'workerId', 'cancelled', 'directId', 'pendingInput', 'cursor', 'model', 'effort', 'compactionId', 'relayId', 'lastObservedCatalog']) {
+    session[key] = saved[key];
+  }
+}
+async function withSessionLease(id, work) {
+  await sessions.get(id)?.idleCheck;
+  let release;
+  try { release = await acquireSessionLease(STATE_DIR, id); }
+  catch (error) { if (error.code === 'session_busy') throw new RequestError(-32602, error.message); throw error; }
+  try { return await work(); } finally { await release(); }
+}
 const sleep = (ms, signal) => new Promise(resolve => {
   if (signal.aborted) return resolve();
   const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
@@ -436,10 +456,10 @@ export function contextWindowFor(session, info = {}, env = process.env) {
     const size = Number(override);
     if (Number.isSafeInteger(size) && size >= 0) return { size, source: 'configured' };
   }
-  if (session.effort == null || session.model === DEFAULT_MODEL)
-    return { size: 0, source: 'unknown' };
   if (Number.isSafeInteger(info.configuredLimit) && info.configuredLimit > 0)
     return { size: info.configuredLimit, source: 'CoS configured maximum' };
+  if (session.effort == null || session.model === DEFAULT_MODEL)
+    return { size: 0, source: 'unknown' };
   return { size: 533333, source: 'user-configured maximum' };
 }
 
@@ -451,17 +471,19 @@ async function localContextSettings(id) {
     ? await fs.readFile(path.join(dataDir(), 'sessions', id, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({})) : {};
   return { configuredLimit: config.sessions?.limitTokens,
     threshold: config.compaction?.auto === true ? config.compaction.autoTokens : undefined,
-    compactionId: meta.id === id ? meta.lastCommittedResumeHandoffId : undefined };
+    compactionId: meta.id === id ? meta.lastCommittedResumeHandoffId : undefined,
+    currentTokens: meta.id === id ? meta.contextTokens : undefined,
+    compacted: meta.id === id && (Boolean(meta.lastCommittedResumeHandoffId) || meta.chatIds?.length > 1) };
 }
 
-async function publishUsage(session, signal, notify, id = session.directId) {
+async function publishUsage(session, signal, notify, id = session.directId, { onlyChanged = false, info: providedInfo } = {}) {
   if (!notify || !id || signal.aborted) return;
   try {
-    const { session: info } = await cos(`/v1/sessions/${id}`, undefined,
-      AbortSignal.any([signal, AbortSignal.timeout(1000)]));
-    const used = info?.contextTokens ?? info?.estimatedTokens;
-    if (!Number.isFinite(used) || used < 0) return;
+    const info = providedInfo ?? (await cos(`/v1/sessions/${id}`, undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(1000)]))).session;
     const local = await localContextSettings(id);
+    const used = info?.contextTokens ?? local.currentTokens ?? (local.compacted ? undefined : info?.estimatedTokens);
+    if (!Number.isFinite(used) || used < 0) return false;
     const { size, source } = contextWindowFor(session, { ...info, configuredLimit: local.configuredLimit });
     if (typeof local.compactionId === 'string' && local.compactionId !== session.compactionId) {
       await notify({ sessionUpdate: 'compaction_update', compactionId: local.compactionId, status: 'completed' });
@@ -469,17 +491,59 @@ async function publishUsage(session, signal, notify, id = session.directId) {
       await saveSession(session);
     }
     // T3 accepts size=0 as unknown and still displays the token count.
-    await notify({
+    const update = {
       sessionUpdate: 'usage_update', used: Math.round(used), size,
       _meta: { estimated: true, source: 'CoS', capacitySource: source,
         ...(Number.isSafeInteger(local.threshold) && local.threshold > 0 ? { autoCompactThreshold: local.threshold } : {}) },
-    });
+    };
+    const signature = JSON.stringify(update);
+    if (!onlyChanged || signature !== session.lastUsageSignature) await notify(update);
+    session.lastUsageSignature = signature;
+    return true;
   } catch { /* usage is optional; it must never block a completed answer */ }
 }
 
+// T3's installed ACP runtime accepts usage updates outside an active turn.
+// Watch metadata changes, not entire transcripts, and skip busy sessions.
+function watchIdleUsage(session, client) {
+  clearInterval(session.idleUsageTimer);
+  let checking = false, previous;
+  const notify = update => client.notify(methods.client.session.update, { sessionId: session.id, update });
+  session.idleUsageTimer = setInterval(() => {
+    if (checking || session.abort || session.draining || !session.directId || processAbort.signal.aborted) return;
+    checking = true;
+    session.idleCheck = (async () => {
+    let release;
+    try {
+      const files = [stateFile(session.id), path.join(dataDir(), 'config.json'), path.join(dataDir(), 'sessions', session.directId, 'meta.json')];
+      const signature = (await Promise.all(files.map(file => fs.stat(file).then(s => `${s.mtimeMs}:${s.size}`).catch(() => 'missing')))).join('|');
+      if (signature === previous || session.abort) return;
+      release = await acquireSessionLease(STATE_DIR, session.id);
+      if (session.abort || !sessions.has(session.id)) return;
+      await refreshSession(session);
+      if (await publishUsage(session, processAbort.signal, notify, session.directId, { onlyChanged: true })) previous = signature;
+    } catch { /* another process is using this session, or CoS is offline */ }
+    finally { await release?.(); checking = false; session.idleCheck = null; }
+    })();
+  }, IDLE_USAGE_MS);
+  session.idleUsageTimer.unref();
+}
+
 async function readInput(id, signal) {
-  const { inputs } = await cos('/v1/inputs?limit=500', undefined, signal);
-  return inputs.find(input => input.id === id);
+  // The common case is a recently admitted input. Avoid pulling up to 500
+  // projected prompts from unrelated sessions on every active poll.
+  const recent = await cos('/v1/inputs?limit=32', undefined, signal);
+  const found = recent.inputs?.find(input => input.id === id);
+  if (found || recent.total <= 32 || recent.inputs?.length < 32) return found;
+  const older = await cos('/v1/inputs?limit=500', undefined, signal);
+  return older.inputs?.find(input => input.id === id);
+}
+
+function adoptDelivery(input, outbox) {
+  if (outbox?.deliveredSessionId && outbox.deliveredSessionId !== input.sessionId) {
+    input.sessionId = outbox.deliveredSessionId;
+    input.from = 0;
+  }
 }
 
 // The same input ID and exact body are idempotent in CoS control API v1.
@@ -493,7 +557,7 @@ async function submitPending(session, input, signal, notify) {
     const known = await withRetry(() => readInput(input.id, signal), signal, { notify });
     if (known) {
       input.accepted = true;
-      if (known.deliveredSessionId) input.sessionId = known.deliveredSessionId;
+      adoptDelivery(input, known);
       await saveSession(session);
       return known;
     }
@@ -512,7 +576,7 @@ async function submitPending(session, input, signal, notify) {
     const result = await withRetry(() => cos('/v1/inputs', input.submission, signal), signal, { notify });
     timing('admitted', input, { apiMs: Date.now() - started });
     input.accepted = true;
-    if (result.input?.deliveredSessionId) input.sessionId = result.input.deliveredSessionId;
+    adoptDelivery(input, result.input);
     await saveSession(session);
     return result.input;
   } catch (error) {
@@ -523,6 +587,28 @@ async function submitPending(session, input, signal, notify) {
       await saveSession(session);
       return;
     }
+    if (error.code === 'not_delivered' && !input.submission.sessionId) {
+      // CoS v1 explicitly reports this only when it opened the first chat but
+      // has no recorded first user message. Verify that proof independently;
+      // use the opened logical session rather than spawning another chat.
+      const detail = await readLive(input.sessionId, signal);
+      const journal = new DirectJournal();
+      await reconcileJournal(input.sessionId, journal, signal, work => withRetry(work, signal, { notify }));
+      const receipt = await readInput(input.id, signal);
+      if (detail?.session?.id === input.sessionId && detail.session.conversationId && detail.session.userMessages === 0 &&
+          detail.live && !detail.session.activeTurnId && !detail.live.activeTurnId && !compactingLive(detail.live) &&
+          !detail.live.stopPending && !(detail.live.recovery?.length) && !receipt && !journal.match(input).user) {
+        const old = input.id;
+        input.id = randomUUID();
+        input.replaces = old;
+        input.submission = { ...input.submission, id: input.id, sessionId: input.sessionId };
+        input.from = 0;
+        input.attempted = input.accepted = false;
+        session.directId = input.sessionId;
+        await saveSession(session);
+        return submitPending(session, input, signal, notify);
+      }
+    }
     throw error;
   }
 }
@@ -530,6 +616,23 @@ async function submitPending(session, input, signal, notify) {
 const readLive = (id, signal) => cos(`/v1/sessions/${id}?live=1`, undefined,
   AbortSignal.any([signal, AbortSignal.timeout(2000)])).catch(() => null);
 const compactingLive = live => Boolean(live?.job?.busy || live?.recovery?.some(r => r.kind === 'compaction'));
+
+async function waitForSessionReady(id, signal) {
+  const deadline = Date.now() + 15 * 60_000;
+  for (;;) {
+    signal.throwIfAborted();
+    // An explicit null live snapshot means the attached conversation changed
+    // while CoS was reading it. Do not confuse that with a settled session.
+    const detail = await withRetry(() => cos(`/v1/sessions/${id}?live=1`, undefined,
+      AbortSignal.any([signal, AbortSignal.timeout(2500)])), signal);
+    if (!detail?.session || (detail.session.id && detail.session.id !== id))
+      throw new Error('CoS logical session is missing or changed; no new input was submitted.');
+    if (detail.live !== null && !compactingLive(detail.live) && !detail.live?.stopPending &&
+        !detail.live?.activeTurnId && !detail.session.activeTurnId) return detail.session;
+    if (Date.now() >= deadline) throw new Error('CoS session has not settled; no new input was submitted.');
+    await sleep(1000, signal);
+  }
+}
 
 async function finishInput(session, input, nextFrom, delivered) {
   if (delivered) {
@@ -542,14 +645,14 @@ async function finishInput(session, input, nextFrom, delivered) {
 
 // The app journals a confirmed input separately from turn events. Match the input ID (or the
 // outbox's native message ID) and its time before accepting a turn, even if its echo comes late.
-async function waitForInput(session, input, signal, onText, { stopping = false, notify, buffered = false } = {}) {
+async function waitForInput(session, input, signal, onText, { stopping = false, notify, buffered = false, initialOutbox } = {}) {
   let journal = new DirectJournal();
   const updates = directUpdates(onText, notify, buffered || stopping);
   const attempt = work => stopping ? work() : withRetry(work, signal, { notify: onText });
   const deadline = Date.now() + DIRECT_PICKUP_MS;
   let streamAbort = new AbortController();
   const initialFrom = Number.isSafeInteger(input.from) && input.from >= 0 ? input.from : 0;
-  let outbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, lastFullRead = 0;
+  let outbox = initialOutbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, liveUnknown = false, lastFullRead = 0;
   let streaming = false, connecting = false, lastConnect = 0, changed = false, wake;
   let stopSent = false, stoppedAt, lastTurnId, orphanSettledAt, orphanKey, deliveryLogged = false;
   const signalChange = () => { changed = true; wake?.(); };
@@ -582,8 +685,8 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         lastSnapshot = Date.now();
       }
       let match = journal.match(input, outbox);
-      if ((!match.user || !outbox) && Date.now() - lastInputRead >= DIRECT_POLL_MS) {
-        outbox = await attempt(() => readInput(input.id, signal));
+      if ((!match.user || outbox?.state !== 'sent') && Date.now() - lastInputRead >= (outbox?.state === 'sent' ? 4000 : DIRECT_POLL_MS)) {
+        outbox = await attempt(() => readInput(input.id, signal)) ?? outbox;
         lastInputRead = Date.now();
         if (!deliveryLogged && outbox?.state === 'sent') {
           deliveryLogged = true;
@@ -593,7 +696,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         if (outbox?.state === 'sent' && outbox.deliveredSessionId && outbox.deliveredSessionId !== input.sessionId) {
           streamAbort.abort(); streamAbort = new AbortController();
           journal = new DirectJournal();
-          input.sessionId = outbox.deliveredSessionId;
+          adoptDelivery(input, outbox);
           await saveSession(session);
           from = lastSnapshot = lastConnect = 0;
           streaming = connecting = false;
@@ -602,7 +705,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         match = journal.match(input, outbox);
       }
       const original = match;
-      if (!original.user && outbox?.state === 'sent' && initialFrom > 0 && Date.now() - lastFullRead >= 30000) {
+      if (!original.user && initialFrom > 0 && (outbox?.state === 'sent' || input.accepted && Date.now() - (deadline - DIRECT_PICKUP_MS) > 5000) && Date.now() - lastFullRead >= 30000) {
         // A journal rewrite or a stale cursor must not strand an input. Once
         // delivery is confirmed, reconcile from the origin if the echo is absent.
         lastFullRead = Date.now();
@@ -647,12 +750,18 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       if (end) endedAt ??= Date.now();
       if ((match.pending || end?.outcome === 'stopped') && Date.now() - lastLiveRead >= (stopping ? 500 : 3000)) {
         lastLiveRead = Date.now();
-        live = (await readLive(input.sessionId, signal))?.live;
+        const detail = await readLive(input.sessionId, signal);
+        live = detail?.live;
+        liveUnknown = !detail || live === null;
       }
-      if (stopping && (match.pending || compactingLive(live))) {
+      if (stopping && (match.pending || compactingLive(live) || liveUnknown && end?.outcome === 'stopped')) {
         // Only stop a turn proven to belong to this input's compaction chain.
         // CoS does not expose a job-cancel API for the interval between turns.
-        const active = match.handoffTurn;
+        const active = match.continued && turnId && !end ? match : match.handoffTurn;
+        if (match.pending && active?.end?.outcome === 'stopped' && live && !compactingLive(live) && !live.activeTurnId && !live.stopPending && !(live.recovery?.length)) {
+          await finishInput(session, input, from, true);
+          return { stopReason: 'cancelled' };
+        }
         if (active?.turnId && !active.end && live?.activeTurnId === active.turnId && !stopSent) {
           const result = await cos(`/v1/sessions/${input.sessionId}/stop`, { turnId: active.turnId }, signal)
             .catch(error => { if (error.status === 409) return null; throw error; });
@@ -665,10 +774,10 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       // Allow its internal continuation to appear, but never delay an explicit T3 Stop.
       if (!stopping && end?.outcome === 'stopped') {
         stoppedAt ??= Date.now();
-        if ((match.pending || compactingLive(live)) && Date.now() - stoppedAt >= 15 * 60_000) {
+        if ((match.pending || compactingLive(live) || liveUnknown) && Date.now() - stoppedAt >= 15 * 60_000) {
           throw new Error('CoS compaction is still unresolved; the input remains pending for recovery.');
         }
-        if (Date.now() - stoppedAt < (match.pending || compactingLive(live) ? 15 * 60_000 : 25000)) {
+        if (Date.now() - stoppedAt < (match.pending || compactingLive(live) || liveUnknown ? 15 * 60_000 : 25000)) {
           await pause(DIRECT_POLL_MS);
           continue;
         }
@@ -731,9 +840,9 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
       const same = pending.promptHash === hash;
       // Old versions persisted only the ID; they can still recover delivered
       // inputs. New versions additionally recover a crash before POST.
-      if (!pending.accepted && pending.submission) await submitPending(session, pending, signal, onText);
+      const receipt = !pending.accepted && pending.submission ? await submitPending(session, pending, signal, onText) : undefined;
       const recovered = await waitForInput(session, pending, signal, same ? onText : () => {},
-        { notify: same ? notify : undefined, buffered: !same });
+        { notify: same ? notify : undefined, buffered: !same, initialOutbox: receipt });
       if (same) {
         await publishUsage(session, signal, notify);
         return recovered.stopReason;
@@ -752,7 +861,6 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
     throw new Error('The selected model is unavailable in CoS. Refresh the account model catalog or choose an available model.');
   }
   const selection = session.model === DEFAULT_MODEL ? {} : { model: session.model, reasoningEffort: session.effort };
-  await publishUsage(session, signal, notify);
   const marker = automation?.mode === 'goal' ? `COS_GOAL_DONE_${randomUUID()}` : null;
   const instructions = marker
     ? `Goal: ${automation.objective}\nWork toward this goal and verify the result. Only once the goal is met, start your final reply with ${marker} on a line by itself. If you need user input or are genuinely blocked, start with ${marker}_BLOCKED instead and explain why.`
@@ -771,12 +879,8 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
     // If an automatic compaction is in progress after the preceding completed
     // turn, let it bind the successor conversation before submitting this one.
     if (session.directId) {
-      const deadline = Date.now() + 15 * 60_000;
-      while (compactingLive((await readLive(session.directId, signal))?.live)) {
-        signal.throwIfAborted();
-        if (Date.now() >= deadline) throw new Error('CoS compaction has not finished; the new prompt was not submitted.');
-        await sleep(1000, signal);
-      }
+      const info = await waitForSessionReady(session.directId, signal);
+      await publishUsage(session, signal, notify, session.directId, { info });
     }
     signal.throwIfAborted();
     const input = { id, sessionId: session.directId ?? id, promptHash: hash,
@@ -784,13 +888,14 @@ async function runDirect(session, text, automation, signal, onText, notify, tool
       submission: { id, ...(session.directId ? { sessionId: session.directId } : {}), text: payload, ...selection }, accepted: false };
     session.pendingInput = input;
     await saveSession(session);
+    let receipt;
     try {
-      await submitPending(session, input, signal, onText);
+      receipt = await submitPending(session, input, signal, onText);
     } catch (error) {
-      if (!isTransient(error)) await finishInput(session, input, 0, false);
+      if (!isTransient(error) && !['id_conflict', 'not_delivered'].includes(error.code)) await finishInput(session, input, 0, false);
       throw error;
     }
-    const result = await waitForInput(session, input, signal, onText, { notify, buffered: Boolean(automation) });
+    const result = await waitForInput(session, input, signal, onText, { notify, buffered: Boolean(automation), initialOutbox: receipt });
     if (result.stopReason === 'cancelled') return 'cancelled';
     const lines = result.answer.trimStart().split('\n');
     const terminal = automation && (marker ? [marker, `${marker}_BLOCKED`] : ['COS_LOOP_BLOCKED']).includes(lines[0].trim());
@@ -812,12 +917,12 @@ async function drain(session, signal) {
 const isOverState = state => state === 'finished' || state === 'failed';
 const processAbort = new AbortController(); // background drains outlive the turn, not the process
 
-const mcpCaller = new McpOverAcpCaller({ clientInfo: { name: 'cos-acp', version: '0.3.0' } });
+const mcpCaller = new McpOverAcpCaller({ clientInfo: { name: 'cos-acp', version: VERSION } });
 export const app = agent({ name: 'cos-acp' })
   .onRequest(methods.agent.initialize, () => ({
     protocolVersion: PROTOCOL_VERSION,
     agentCapabilities: { loadSession: false, promptCapabilities: { embeddedContext: true, image: true }, mcpCapabilities: { http: true, acp: true }, sessionCapabilities: { resume: {}, close: {}, additionalDirectories: {} } },
-    agentInfo: { name: 'cos-acp', title: 'Chat On Steroids', version: '0.3.0' },
+    agentInfo: { name: 'cos-acp', title: 'Chat On Steroids', version: VERSION },
     authMethods: [],
   }))
   .onRequest(methods.agent.session.new, async ({ client, params }) => {
@@ -829,9 +934,10 @@ export const app = agent({ name: 'cos-acp' })
     sessions.set(sessionId, session);
     const setup = await sessionSetup(session, client);
     await saveSession(session);
+    watchIdleUsage(session, client);
     return { sessionId, ...setup };
   })
-  .onRequest(methods.agent.session.resume, async ({ params, client, signal }) => {
+  .onRequest(methods.agent.session.resume, async ({ params, client, signal }) => withSessionLease(params.sessionId, async () => {
     // Never claim an old logical session was restored when its mapping is gone.
     if (!sessions.has(params.sessionId)) {
       const restored = await loadSession(params.sessionId);
@@ -839,15 +945,20 @@ export const app = agent({ name: 'cos-acp' })
       sessions.set(params.sessionId, restored);
     }
     const session = sessions.get(params.sessionId);
+    if (session.abort || session.draining) throw new RequestError(-32602, 'This CoS session is still running.');
+    await refreshSession(session);
     session.cwd = params.cwd;
     session.additionalDirectories = params.additionalDirectories ?? [];
     session.mcpServers = params.mcpServers ?? [];
     const setup = await sessionSetup(session, client);
+    await saveSession(session);
     await publishUsage(session, signal, update => client.notify(methods.client.session.update, { sessionId: session.id, update }));
+    watchIdleUsage(session, client);
     return session.workerId || !session.catalog.length ? {} : setup;
-  })
-  .onRequest(methods.agent.session.setConfigOption, async ({ params, client, signal }) => {
+  }))
+  .onRequest(methods.agent.session.setConfigOption, async ({ params, client, signal }) => withSessionLease(params.sessionId, async () => {
     const session = sessions.get(params.sessionId);
+    if (session && !session.abort && !session.draining) await refreshSession(session);
     if (!session || session.abort || !sessionOptions(session).some(option => option.id === params.configId &&
         option.options.some(choice => choice.value === params.value))) {
       throw new RequestError(-32602, 'This model or reasoning setting is unavailable in the current CoS session.');
@@ -860,10 +971,11 @@ export const app = agent({ name: 'cos-acp' })
     await saveSession(session);
     await publishUsage(session, signal, update => client.notify(methods.client.session.update, { sessionId: session.id, update }));
     return { configOptions: sessionOptions(session) };
-  })
+  }))
   .onRequest(methods.agent.session.close, ({ params }) => {
     const session = sessions.get(params.sessionId);
     if (session?.abort) throw new RequestError(-32602, 'Stop the active CoS turn before closing its ACP session.');
+    clearInterval(session?.idleUsageTimer);
     sessions.delete(params.sessionId);
     return {}; // Keep the durable logical mapping for future session/resume.
   })
@@ -880,61 +992,79 @@ async function handlePrompt({ params, signal, client }) {
     const session = sessions.get(params.sessionId);
     if (!session) throw new Error('Unknown session.');
     if (session.abort) throw new Error('This CoS session is already running.');
-  const raw = await promptText(params.prompt, session);
-    if (!raw) throw new Error('Empty prompt.');
-    if (session.abort) throw new Error('This CoS session is already running.');
-    const command = raw.match(/^\/(loop|goal)(?:\s+([\s\S]*))?$/);
-    const automation = command && { mode: command[1], objective: command[2]?.trim() };
+    session.abort = new AbortController();
+    const turnSignal = AbortSignal.any([signal, session.abort.signal, processAbort.signal]);
+    let release, relay, direct = false;
     const notify = update => client.notify(methods.client.session.update, { sessionId: params.sessionId, update });
     const onText = (text, messageId) => notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, ...(messageId ? { messageId } : {}) });
+    try {
+    if (session.draining) await session.draining;
+    await session.idleCheck;
+    turnSignal.throwIfAborted();
+    release = await acquireSessionLease(STATE_DIR, session.id);
+    await refreshSession(session);
+    const raw = await promptText(params.prompt, session);
+    if (!raw) throw new Error('Empty prompt.');
+    const command = raw.match(/^\/(loop|goal)(?:\s+([\s\S]*))?$/);
+    const automation = command && { mode: command[1], objective: command[2]?.trim() };
     if (automation && !automation.objective) {
       await onText(`Enter /${automation.mode} followed by the work you want CoS to do. Use T3's Stop button to interrupt.\n`);
       return { stopReason: 'end_turn' };
     }
     if (automation && session.workerId) throw new Error('Loop and Goal need a new CoS thread. This thread is linked to an existing CoS worker.');
-    session.abort = new AbortController();
-    const turnSignal = AbortSignal.any([signal, session.abort.signal]);
-    const direct = session.directId || session.pendingInput || automation || (!session.workerId && session.model !== DEFAULT_MODEL);
-  let relay;
-    try {
+    direct = session.directId || session.pendingInput || automation || (!session.workerId && session.model !== DEFAULT_MODEL);
     if (direct) {
       // Keep the relay address stable across a process crash while a submitted
       // prompt still contains that address. New sessions use an opaque ID.
-      if (!session.relayId) {
+      if (!session.pendingInput || !session.relayId) {
         session.relayId = session.pendingInput ? session.id : randomUUID();
         await saveSession(session);
       }
-      relay = await createToolRelay(session.relayId, session.mcpServers, session.cwd, turnSignal, path.join(path.dirname(STATE_DIR), 'payloads', session.id), { client, caller: mcpCaller, notify });
+      const ledger = await openToolLedger(path.dirname(STATE_DIR), session.id, notify);
+      relay = await createToolRelay(session.relayId, session.mcpServers, session.cwd, turnSignal, path.join(path.dirname(STATE_DIR), 'payloads', session.id), { client, caller: mcpCaller, notify, ledger });
       const script = fileURLToPath(new URL('./t3-tool.mjs', import.meta.url));
       const quote = s => process.platform === 'win32' ? "'" + s.replaceAll("'", "''") + "'" : "'" + s.replaceAll("'", "'\\''") + "'";
       const prefix = relay ? `node ${quote(script)} ${quote(relay.address)}` : '';
-      const toolContext = relay ? `<cos_acp_tools>\nUse the CoS terminal to call the actual T3 MCP servers for this thread. These commands are session-scoped and use the existing T3 permissions. Available servers: ${relay.names.join(', ')}.\nDiscover: ${prefix} list t3-code (or another listed server).\nSchema: ${prefix} schema t3-code orchestrator_capabilities\nCall: ${process.platform === 'win32' ? "'{}' | " : "printf '%s' '{}' | "}${prefix} call t3-code orchestrator_capabilities\nReplace the server, tool and JSON arguments with the requested operation. Read the tool schema first. Do not expose credentials, use this route outside the current thread, or bypass confirmation requirements. The ordinary T3 terminal fallback environment may not exist in CoS.\nWorking directory: ${session.cwd ?? '(not provided)'}\n</cos_acp_tools>` : '';
+      const toolContext = relay ? `<cos_acp_tools>\nUse the CoS terminal to call the actual T3 MCP servers for this thread. These commands are session-scoped and use the existing T3 permissions. Available servers: ${relay.names.join(', ')}.\nDiscover: ${prefix} list t3-code (or another listed server).\nSchema: ${prefix} schema t3-code orchestrator_capabilities\nCall: ${process.platform === 'win32' ? "'{}' | " : "printf '%s' '{}' | "}${prefix} call t3-code orchestrator_capabilities\nReplace the server, tool and JSON arguments with the requested operation. Read the tool schema first. Do not expose credentials, use this route outside the current thread, or bypass confirmation requirements. The ordinary T3 terminal fallback environment may not exist in CoS. If this active turn is compacted, retain these exact relay commands and any in-flight tool operation identities in the handoff; do not repeat an uncertain mutation. A later user prompt supplies a fresh relay address.\nWorking directory: ${session.cwd ?? '(not provided)'}\n</cos_acp_tools>` : '';
       const workspaceContext = `<cos_acp_workspace>\nT3 working directory: ${session.cwd ?? '(not provided)'}\n${session.additionalDirectories?.length ? 'Additional T3 workspace roots: ' + session.additionalDirectories.join('; ') + '\n' : ''}Use these paths with CoS tools, following the existing CoS and T3 workspace permissions.\n</cos_acp_workspace>`;
       const skillContext = selectedSkillContext(raw, session.skills ?? []);
-      return { stopReason: await runDirect(session, raw, automation, turnSignal, onText, notify, [workspaceContext, skillContext, toolContext].filter(Boolean).join('\n\n')) };
+      const recoveryContext = ledger.recovery.length ? `<cos_acp_tool_recovery>\nPreviously interrupted native MCP operations: ${JSON.stringify(ledger.recovery)}. Do not repeat a mutation with an uncertain outcome without inspecting the native state first.\n</cos_acp_tool_recovery>` : '';
+      return { stopReason: await runDirect(session, raw, automation, turnSignal, onText, notify, [workspaceContext, skillContext, toolContext, recoveryContext].filter(Boolean).join('\n\n')) };
     }
       return { stopReason: await runTurn(session, session.workerId ? raw : splitFirstPrompt(raw), turnSignal, onText) };
     } catch (error) {
-      if (direct && session.pendingInput && turnSignal.aborted) await stopDirect(session, onText);
+      if (direct && session.pendingInput && turnSignal.aborted && !processAbort.signal.aborted) {
+        await stopDirect(session, onText);
+        await publishUsage(session, AbortSignal.timeout(1500), notify);
+      }
       if (!turnSignal.aborted) throw error;
       return { stopReason: 'cancelled' }; // the abort landed mid-request; still a cancel, not an error
     } finally {
-    relay?.close();
+    await relay?.close();
       const slot = session.slot;
       session.slot = null;
-      if (turnSignal.aborted && session.workerId) {
+      if (release && turnSignal.aborted && session.workerId) {
         // CoS cannot stop a worker, so it keeps running: keep its slot and drain it in the background.
         session.cancelled = true;
         session.draining = drain(session, processAbort.signal)
           .catch(error => logError(`drain session=${session.id}: ${error.message}`))
-          .finally(() => { session.draining = null; return releaseSlot(slot); });
+          .finally(async () => { await releaseSlot(slot); await release(); session.draining = null; });
       } else await releaseSlot(slot);
-      if (session.workerId) await saveSession(session).catch(error => logError('could not save session: ' + error.message));
+      if (release && session.workerId) await saveSession(session).catch(error => logError('could not save session: ' + error.message));
+      if (!session.draining) await release?.();
       session.abort = null;
     }
 }
 
 if (process.argv[1]?.endsWith('cos-acp.mjs')) {
+  // A lost ACP transport is not user consent to stop the browser generation.
+  // Release local resources and let a new ACP process adopt the pending input.
+  process.stdin.once('end', () => processAbort.abort());
+  process.stdout.once('error', () => processAbort.abort());
   const connection = app.connect(ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin)));
-  await connection.closed;
+  try { await connection.closed; }
+  finally {
+    processAbort.abort();
+    for (const session of sessions.values()) clearInterval(session.idleUsageTimer);
+  }
 }

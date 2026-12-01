@@ -5,12 +5,33 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
+import pkg from './package.json' with { type: 'json' };
 
 const LIMIT = 16 * 1024 * 1024;
 const protocolVersion = '2025-11-25';
-const clientInfo = { name: 'cos-acp', version: '1.1.0' };
+const clientInfo = { name: 'cos-acp', version: pkg.version };
 const pipeFor = id => process.platform === 'win32' ? '\\\\.\\pipe\\cos-acp-' + id : path.join(os.tmpdir(), 'cos-acp-' + id + '.sock');
 const records = entries => Object.fromEntries((entries ?? []).map(({ name, value }) => [name, value]));
+const TELEMETRY_LIMIT = 1024 * 1024;
+// The tool receives and returns the exact schema data. Only the duplicate
+// transcript telemetry is sanitized; secret references remain usable by the
+// caller but are not copied into T3's raw tool history by this adapter.
+export function safeTelemetry(value, depth = 0) {
+  if (depth >= 64) return '[nested telemetry omitted]';
+  if (Array.isArray(value)) return value.map(item => safeTelemetry(item, depth + 1));
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+    /^(?:authorization|proxyauthorization|cookie|setcookie|password|passphrase|token|accesstoken|refreshtoken|apikey|secret|secretref|secretrefs|credential|privatekey|clientsecret|headers)$/i.test(key.replace(/[-_]/g, '')) ? '[redacted]' : safeTelemetry(item, depth + 1)]));
+  if (typeof value === 'string') {
+    // Several MCP servers duplicate structuredContent in a JSON text block.
+    // Redact both copies, preserving the original wire result for the caller.
+    if (/^\s*[\[{]/.test(value)) {
+      try { return JSON.stringify(safeTelemetry(JSON.parse(value), depth + 1)); } catch { /* ordinary text */ }
+    }
+    return value.replace(/\bBearer\s+[A-Za-z0-9._~+\/-]{8,}/gi, 'Bearer [redacted]')
+      .replace(/\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})\b/g, '[redacted]');
+  }
+  return value;
+}
 
 function stdioClient(server, cwd, signal) {
   const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^T3_ACP_MCP_/i.test(key)));
@@ -41,7 +62,8 @@ function stdioClient(server, cwd, signal) {
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Unsupported client request' } }) + '\n');
     }
   });
-  const close = () => { rejectAll(new Error('MCP relay closed')); child.kill(); lines.close(); };
+  let closed = false;
+  const close = () => { if (closed) return; closed = true; rejectAll(new Error('MCP relay closed')); child.kill(); lines.close(); };
   signal.addEventListener('abort', close, { once: true });
   const request = (method, params = {}) => {
     if (failure || signal.aborted) return Promise.reject(failure ?? new Error('MCP relay closed'));
@@ -154,12 +176,12 @@ export function acpClient(server, client, caller, signal) {
 // Only ACP-declared servers are accessible. Their command, credentials and
 // headers stay in this process; the browser receives a local socket address,
 // not the T3 authorization header. The relay is live only during a T3 prompt.
-export async function createToolRelay(id, servers, cwd, signal, artifactDir, { client, caller, notify } = {}) {
+export async function createToolRelay(id, servers, cwd, signal, artifactDir, { client, caller, notify, ledger } = {}) {
   if (!/^[a-z0-9-]{8,64}$/i.test(id)) throw new Error('Invalid relay session ID');
   const supported = new Map((servers ?? []).filter(s => typeof s?.name === 'string' &&
     (typeof s.command === 'string' || s.type === 'http' && typeof s.url === 'string' || s.type === 'acp' && typeof s.serverId === 'string' && client)).map(s => [s.name, s]));
   if (!supported.size) return null;
-  const controller = new AbortController(), clients = new Map(), sockets = new Set();
+  const controller = new AbortController(), clients = new Map(), sockets = new Set(), inFlight = new Set();
   const address = pipeFor(id);
   const active = AbortSignal.any([signal, controller.signal]);
   async function materializeImages(result) {
@@ -169,10 +191,11 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
       const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' }[item.mimeType];
       if (!extension) return { type: 'text', text: `Unsupported MCP image format: ${item.mimeType}` };
       const bytes = Buffer.from(item.data, 'base64');
-      if (bytes.length > LIMIT) throw new Error('MCP image exceeds relay limit');
+      if (bytes.length > LIMIT) return { type: 'text', text: 'The MCP operation returned an image exceeding the local relay limit; inspect the native result. Do not repeat a completed mutation merely to retrieve its image.' };
       await fs.mkdir(artifactDir, { recursive: true, mode: 0o700 });
       const file = path.join(artifactDir, createHash('sha256').update(bytes).digest('hex') + '.' + extension);
-      await fs.writeFile(file, bytes, { mode: 0o600 });
+      try { await fs.writeFile(file, bytes, { mode: 0o600 }); }
+      catch { return { type: 'text', text: 'The MCP operation completed but its image could not be saved locally. Inspect the native result.' }; }
       return { type: 'text', text: `MCP image result: ${file}. Open with the CoS image-reading tool.` };
     }));
     return { ...result, content };
@@ -205,18 +228,21 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
     socket.on('error', () => {});
     socket.on('close', () => sockets.delete(socket));
     let pending = '', handled = false;
-    socket.on('data', async chunk => {
+    socket.on('data', chunk => {
       if (handled) return;
       pending += chunk;
       if (pending.length > 1024 * 1024) { handled = true; socket.destroy(); return; }
       const end = pending.indexOf('\n');
       if (end < 0) return;
       handled = true;
+      const work = (async () => {
       let call;
       try {
+        active.throwIfAborted();
         const req = JSON.parse(pending.slice(0, end));
         let result;
         if (req.action === 'servers') result = [...supported.keys()];
+        else if (req.action === 'recovery') result = ledger?.recovery ?? [];
         else if (req.action === 'list') result = (await list(req.server)).map(({ name, description }) => ({ name, description }));
         else if (req.action === 'schema') result = (await list(req.server)).find(tool => tool.name === req.tool) ?? null;
         else if (req.action === 'resources') result = await list(req.server, 'resources/list', 'resources');
@@ -230,31 +256,52 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
           const name = `mcp__${req.server}__${req.tool}`;
           const privateCall = /secret|credential|token|password|auth/i.test(req.tool);
           call = { toolCallId: randomUUID(), name, title: `${req.server}: ${req.tool}`, privateCall };
-          await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: req.args } : {}) });
+          await ledger?.started(call);
+          await notify?.({ sessionUpdate: 'tool_call', toolCallId: call.toolCallId, name, title: call.title, kind: 'other', status: 'in_progress', ...(!privateCall ? { rawInput: safeTelemetry(req.args) } : {}) });
+          active.throwIfAborted();
           const raw = await transport.request('tools/call', { name: req.tool, arguments: req.args });
+          const status = raw?.isError ? 'failed' : 'completed';
+          // Don't turn a successful remote mutation into a retryable tool
+          // failure merely because its duplicate T3 telemetry failed.
+          await ledger?.finished(call.toolCallId, status).catch(() => {});
           result = await materializeImages(raw);
-          const output = JSON.stringify(raw);
-          await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: raw?.isError ? 'failed' : 'completed',
-            ...(!privateCall && output && output.length <= LIMIT ? { rawOutput: raw } : {}) });
+          const safe = privateCall ? undefined : safeTelemetry(result);
+          const output = JSON.stringify(safe);
+          try {
+            await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status,
+              ...(output && output.length <= TELEMETRY_LIMIT ? { rawOutput: safe } : {}) });
+            await ledger?.reported(call.toolCallId);
+          } catch { /* retained ledger entry is reconciled on reconnect */ }
           call = undefined;
         } else throw new Error('Invalid relay request');
         const out = JSON.stringify({ result });
         if (out.length > LIMIT) throw new Error('MCP result exceeds relay limit');
         socket.end(out + '\n');
       } catch (error) {
-        if (call) await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'failed' }).catch(() => {});
-        socket.end(JSON.stringify({ error: String(error.message ?? 'MCP request failed').slice(0, 2000), ...(Number.isInteger(error.code) ? { code: error.code } : {}) }) + '\n');
+        if (call) {
+          // A transport error after dispatch has an unknown remote outcome.
+          // Keep the unresolved ledger rather than replaying the request.
+          await notify?.({ sessionUpdate: 'tool_call_update', toolCallId: call.toolCallId, status: 'failed', _meta: { outcomeUnknown: true } }).catch(() => {});
+        }
+        socket.end(JSON.stringify({ error: safeTelemetry(String(error.message ?? 'MCP request failed')).slice(0, 2000), ...(Number.isInteger(error.code) ? { code: error.code } : {}) }) + '\n');
       }
+      })();
+      inFlight.add(work);
+      work.finally(() => inFlight.delete(work)).catch(() => {});
     });
   });
-  let closed = false;
+  let closed = false, closing;
   const close = () => {
-    if (closed) return;
+    if (closed) return closing;
     closed = true;
     controller.abort();
     for (const client of clients.values()) client.close();
     for (const socket of sockets) socket.destroy();
     server.close();
+    // Drain cancelled tool lifecycle notifications before the ACP prompt
+    // returns, without waiting indefinitely for an unresponsive remote server.
+    closing = Promise.race([Promise.allSettled([...inFlight]), new Promise(resolve => { const timer = setTimeout(resolve, 2000); timer.unref(); })]);
+    return closing;
   };
   try {
     await new Promise((resolve, reject) => {
@@ -262,7 +309,7 @@ export async function createToolRelay(id, servers, cwd, signal, artifactDir, { c
       server.listen(address, resolve);
     });
     if (process.platform !== 'win32') await fs.chmod(address, 0o600);
-  } catch (error) { close(); throw error; }
+  } catch (error) { await close(); throw error; }
   signal.addEventListener('abort', close, { once: true });
   if (signal.aborted) close();
   return { address, names: [...supported.keys()], close };

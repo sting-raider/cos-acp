@@ -1,6 +1,6 @@
 {
   "name": "cos-acp",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Chat On Steroids local ACP provider for T3 Code",
   "main": "cos-acp.mjs",
   "scripts": {
