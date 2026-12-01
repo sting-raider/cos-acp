@@ -26,6 +26,8 @@ const SETTLE_MS = Number(process.env.COS_ACP_SETTLE_MS ?? 5000);
 const DRAIN_GIVE_UP_MS = Number(process.env.COS_ACP_DRAIN_GIVE_UP_MS) || 60_000;
 const DIRECT_PICKUP_MS = 120_000;
 const REPLY_SETTLE_MS = 15_000;
+// A turn CoS keeps open while its page runs nothing (no generation, tool call or Stop) has stalled.
+const STALL_MS = Number(process.env.COS_ACP_STALL_MS) || 5 * 60_000;
 const DIRECT_POLL_MS = Number(process.env.COS_ACP_DIRECT_POLL_MS) || 750;
 const DIRECT_RECONCILE_MS = 4000;
 const IDLE_USAGE_MS = Math.max(500, Number(process.env.COS_ACP_IDLE_USAGE_MS) || 15000);
@@ -695,6 +697,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
   const initialFrom = Number.isSafeInteger(input.from) && input.from >= 0 ? input.from : 0;
   let outbox = initialOutbox, endedAt, from = initialFrom, lastSnapshot = 0, lastInputRead = 0, lastUsage = 0, lastLiveRead = 0, live, liveUnknown = false, lastFullRead = 0;
   let streaming = false, connecting = false, lastConnect = 0, changed = false, wake;
+  let lastStallRead = 0, stallKey, stallSince;
   let stopSent = false, stoppedAt, lastTurnId, lastUserId, orphanSettledAt, orphanKey, deliveryLogged = false, lastCancel = Date.now();
   const signalChange = () => { changed = true; wake?.(); };
   // A slow reconciliation HTTP request must not hold up a proven SSE event.
@@ -849,6 +852,21 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         lastUsage = Date.now();
         const id = input.sessionId;
         usageRead = launchRead(s => cos(`/v1/sessions/${id}`, undefined, AbortSignal.any([s, AbortSignal.timeout(1000)])), false);
+      }
+      if (!stopping && turnId && !end && Date.now() - lastStallRead >= Math.min(15_000, STALL_MS / 4)) {
+        lastStallRead = Date.now();
+        const key = `${turnId}|${from}|${events?.length}`;
+        const detail = await readLive(input.sessionId, signal);
+        const live = detail?.live;
+        const stalled = Boolean(detail?.session?.activeTurnId && live && !live.activeTurnId && !live.stopPending && !compactingLive(live));
+        if (!stalled || key !== stallKey) { stallKey = key; stallSince = stalled ? Date.now() : undefined; }
+        else if (Date.now() - stallSince >= STALL_MS) {
+          // CoS's own recovery did not resume it. Stop the turn so the chat accepts the next prompt.
+          await cos(`/v1/sessions/${input.sessionId}/stop`, { turnId: detail.session.activeTurnId }, signal)
+            .catch(error => { if (error.status === 409 || missing(error)) return null; throw error; });
+          await finishInput(session, input, from, true);
+          throw new Error(`CoS's browser turn stopped and did not resume within ${Math.round(STALL_MS / 60_000)} minutes, so the bridge stopped it. Send a follow-up to continue.`);
+        }
       }
       if (end) endedAt ??= Date.now();
       if ((match.pending || end?.outcome === 'stopped' || stopping && match.continued && !end) && Date.now() - lastLiveRead >= (stopping ? 500 : 3000)) {

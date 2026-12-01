@@ -1188,3 +1188,15 @@ test('a cancelled worker keeps its slot until it really finishes', async t => {
   assert.ok(Date.now() - started > 250, 'B must wait for the cancelled A worker to finish');
   assert.ok(!a.chunks().some(c => c.includes('A late')));
 });
+
+test('a turn CoS keeps open while its page runs nothing is stopped and reported', { timeout: 10000 }, async t => {
+
+  const api = directAPI(() => undefined);
+  const serve = (url, body) => url.pathname.startsWith('/v1/sessions/') && url.searchParams.has('live') && !url.pathname.endsWith('/stop')
+    ? { body: { session: { activeTurnId: 'turn-1' }, live: { activeTurnId: null, stopPending: false, recovery: [] } } }
+    : api.serve(url, body);
+  const h = await harness(t, { serve, stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STALL_MS: '600' } });
+  const reply = await h.prompt('long task');
+  assert.match(reply.error?.message ?? '', /did not resume within/);
+  assert.deepEqual(api.stops, ['turn-1']);
+});
