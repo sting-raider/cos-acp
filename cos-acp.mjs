@@ -24,7 +24,7 @@ const BACKOFF_MS = Number(process.env.COS_ACP_BACKOFF_MS) || 2000;
 const DONE = new Set(['sleeping', 'finished', 'failed']);
 const SETTLE_MS = Number(process.env.COS_ACP_SETTLE_MS ?? 5000);
 const DRAIN_GIVE_UP_MS = Number(process.env.COS_ACP_DRAIN_GIVE_UP_MS) || 60_000;
-const DIRECT_PICKUP_MS = 120_000;
+const DIRECT_PICKUP_MS = Number(process.env.COS_ACP_PICKUP_MS) || 15 * 60_000;
 const REPLY_SETTLE_MS = 15_000;
 // A turn CoS keeps open while its page runs nothing (no generation, tool call or Stop) has stalled.
 const STALL_MS = Number(process.env.COS_ACP_STALL_MS) || 5 * 60_000;
@@ -924,7 +924,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
         stopSent = Boolean(result);
       }
       if (!turnId && !original.turnId && Date.now() > deadline) {
-        throw new Error(outbox?.error || 'CoS did not pick up the message within two minutes. Check its browser connection and outbox.');
+        throw new Error(outbox?.error || `CoS did not pick up the message within ${Math.round(DIRECT_PICKUP_MS / 60_000)} minutes. Check its browser connection and outbox.`);
       }
       await pause(stopping ? 300 : DIRECT_POLL_MS);
     }
