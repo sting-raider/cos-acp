@@ -855,7 +855,7 @@ async function waitForInput(session, input, signal, onText, { stopping = false, 
       }
       if (!stopping && turnId && !end && Date.now() - lastStallRead >= Math.min(15_000, STALL_MS / 4)) {
         lastStallRead = Date.now();
-        const key = `${turnId}|${from}|${events?.length}`;
+        const key = `${turnId}|${events?.filter(e => e.kind !== 'progress').length}`; // CoS writes progress notes while it retries recovery
         const detail = await readLive(input.sessionId, signal);
         const live = detail?.live;
         const stalled = Boolean(detail?.session?.activeTurnId && live && !live.activeTurnId && !live.stopPending && !compactingLive(live));

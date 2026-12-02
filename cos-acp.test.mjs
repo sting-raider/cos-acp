@@ -1193,7 +1193,7 @@ test('a turn CoS keeps open while its page runs nothing is stopped and reported'
 
   const api = directAPI(() => undefined);
   const serve = (url, body) => url.pathname.startsWith('/v1/sessions/') && url.searchParams.has('live') && !url.pathname.endsWith('/stop')
-    ? { body: { session: { activeTurnId: 'turn-1' }, live: { activeTurnId: null, stopPending: false, recovery: [] } } }
+    ? (api.append({ kind: 'progress', turnId: 'turn-1' }), { body: { session: { activeTurnId: 'turn-1' }, live: { activeTurnId: null, stopPending: false, recovery: [] } } })
     : api.serve(url, body);
   const h = await harness(t, { serve, stream: api.stream, env: { COS_ACP_DIRECT_POLL_MS: '50', COS_ACP_STALL_MS: '600' } });
   const reply = await h.prompt('long task');
