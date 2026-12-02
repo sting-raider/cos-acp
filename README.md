@@ -124,6 +124,8 @@ Set overrides in T3's provider environment and reload the provider after changin
 | `COS_ACP_CONTEXT_WINDOW` | Optional integer capacity override; `0` reports used tokens without a maximum. |
 | `COS_ACP_DIRECT_POLL_MS` | 750 ms snapshot fallback interval. Streaming is preferred; reconciliation runs periodically. |
 | `COS_ACP_IDLE_USAGE_MS` | 15000 ms metadata-watch interval for connected idle sessions (minimum 500 ms). No transcript scan or API request when metadata is unchanged. |
+| `COS_ACP_PICKUP_MS` | 900000 ms for CoS to pick up a submitted message before the prompt fails. The input is kept for recovery. |
+| `COS_ACP_STALL_MS` | 300000 ms. If CoS keeps a turn open but its page runs nothing (no reply, tool call or Stop) for this long, the bridge stops the turn and fails the prompt. CoS recovery notes do not count as activity. |
 | `COS_ACP_STOP_WATCHDOG` | Enabled by default. Set `0` to disable the detached, exact-input Stop recovery helper (the in-process drain and resume recovery remain). |
 | `COS_ACP_STOP_WATCHDOG_MS` | 900000 ms maximum detached recovery lifetime, clamped to 1000–900000 ms. Unconfirmed intent remains persisted. |
 | `COS_ACP_TIMING` | Set `1` for sanitized stderr admission and browser delivery timings; no message text or tokens are logged. |
